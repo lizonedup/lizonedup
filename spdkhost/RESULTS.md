@@ -110,8 +110,16 @@ stats command.
 | zone size | zones | native dup_append | fallback zone_append | gap |
 |---|---|---|---|---|
 | 2 MiB (T7 base) | 48 | 84.2 % | 48.8 % | 35.4 pp |
+| 128 MiB | 64 | **84.3 %** | **80.1 %** | 4.2 pp |
 | 1 GiB | 8 | **82.2 %** | **80.2 %** | 2.0 pp |
 | 2 GiB | 4 | **81.2 %** | **80.9 %** | 0.2 pp |
+
+128 MiB arm (`boot_zs.sh ... 128`, 64 zones x 8192 pages, `t7w -s 13`
+= 149,760 writes ≈ 4.5 fills): native 84.3 % / 23,523 physical pages,
+fallback 80.1 % / 29,752 (+26 % physical).  The fallback gap closes
+monotonically with zone size: 35.4 pp at 2 MiB -> 4.2 pp at 128 MiB ->
+2.0 pp at 1 GiB -> 0.2 pp at 2 GiB, while native holds 81-84 % across
+the whole range.
 
 Physical pages follow the same collapse (1 GiB: 204,977 vs 227,884, +11 %;
 2 GiB: 395,189 vs 399,674, +1 %).  The fallback penalty is a *zone-churn*

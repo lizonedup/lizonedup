@@ -17,9 +17,10 @@ OUT=$ROOT/runs/$NAME
 PORT=$((23000 + $(echo "$NAME" | cksum | cut -d' ' -f1) % 2000))
 
 case $ZS in
+    128)  PLANE=1; BLK=64 ;;  # 8 GiB device, 64 zones x 8192 pages
     1024) PLANE=1; BLK=8 ;;   # 8 GiB device, 8 zones
     2048) PLANE=2; BLK=8 ;;   # 8 GiB device, 4 zones (num_page caps at 65536)
-    *) echo "ZS_MB must be 1024 or 2048"; exit 1 ;;
+    *) echo "ZS_MB must be 128, 1024 or 2048"; exit 1 ;;
 esac
 DEVSZ=$(( ZS * BLK / PLANE ))    # MB (a zone spans PLANE planes)
 
