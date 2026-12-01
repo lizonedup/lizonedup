@@ -804,26 +804,129 @@ typedef struct LZRec {
     uint64_t fp;
 } LZRec;
 
-static LZRec *lz_flog;
-static uint64_t lz_flog_n, lz_flog_cap, lz_flog_ckpt;
+#define LZ_SEG_RECORDS 256          /* one 4 KiB metadata segment */
+#define LZ_SEG_MAX_OWNED 4          /* base + at most four unmerged  */
+#define LZ_SEG_RETIRED 0xFFFFFFFFu
+
+typedef struct LZSeg {
+    uint32_t next;                  /* next segment of the same owner */
+    uint32_t owner;
+    uint32_t used;
+    uint32_t closed;                /* sealed at a checkpoint boundary */
+    LZRec rec[LZ_SEG_RECORDS];
+} LZSeg;
+
+static LZSeg *lz_segs;
+static uint32_t lz_nsegs, lz_cap_segs;
+static uint64_t lz_seg_watermark;   /* segments created before ckpt     */
+
+static LZSeg *lz_seg_at(uint32_t i)
+{
+    return i < lz_nsegs ? &lz_segs[i] : NULL;
+}
+
+static LZSeg *lz_seg_new(uint32_t owner)
+{
+    LZSeg *s;
+    if (lz_nsegs == lz_cap_segs) {
+        lz_cap_segs = lz_cap_segs ? lz_cap_segs * 2 : 256;
+        lz_segs = g_realloc(lz_segs, sizeof(LZSeg) * lz_cap_segs);
+    }
+    s = &lz_segs[lz_nsegs];
+    memset(s, 0, sizeof(*s));
+    s->owner = owner;
+    s->next = LZ_SEG_RETIRED;
+    LZ.n_seg_allocs++;
+    return &lz_segs[lz_nsegs++];
+}
 
 static void lz_log_append(uint32_t type, uint32_t zid, uint32_t gen,
                           uint64_t owner, uint64_t src, uint64_t fp)
 {
+    LZZone *z;
+    LZSeg *s;
     if (!lz_inited || !LZ.enabled) {
         return;
     }
-    if (lz_flog_n == lz_flog_cap) {
-        lz_flog_cap = lz_flog_cap ? lz_flog_cap * 2 : 65536;
-        lz_flog = g_realloc(lz_flog, sizeof(LZRec) * lz_flog_cap);
+    lz_ensure_zone(LZ.n, (int)zid);
+    z = &LZ.zones[zid];
+    s = lz_seg_at(z->seg_tail >= 0 ? (uint32_t)z->seg_tail : 0);
+    if (!s || s->owner != zid || s->used == LZ_SEG_RECORDS ||
+        s->closed || z->seg_tail < 0) {
+        uint32_t idx = lz_nsegs;
+        s = lz_seg_new(zid);
+        s->next = z->seg_tail >= 0 ? (uint32_t)z->seg_tail : LZ_SEG_RETIRED;
+        (void)idx;
+        z->seg_tail = (int32_t)(lz_nsegs - 1);
+        z->n_segs++;
     }
-    lz_flog[lz_flog_n].type = type;
-    lz_flog[lz_flog_n].zid = zid;
-    lz_flog[lz_flog_n].gen = gen;
-    lz_flog[lz_flog_n].owner = owner;
-    lz_flog[lz_flog_n].src = src;
-    lz_flog[lz_flog_n].fp = fp;
-    lz_flog_n++;
+    s->rec[s->used].type = type;
+    s->rec[s->used].zid = zid;
+    s->rec[s->used].gen = gen;
+    s->rec[s->used].owner = owner;
+    s->rec[s->used].src = src;
+    s->rec[s->used].fp = fp;
+    s->used++;
+}
+
+/* Compact a zone's chain into one base segment holding only its live
+ * descriptors; older segments are retired (skipped by replay).        */
+static void lz_seg_compact(FemuCtrl *n, uint32_t zid)
+{
+    LZZone *z;
+    LZDir *d;
+    uint64_t base_lpn;
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
+    uint32_t w, baseidx;
+    LZSeg *base;
+
+    if (zid >= (uint32_t)n->num_zones) {
+        return;
+    }
+    z = &LZ.zones[zid];
+    d = (LZDir *)z->dir;
+    if (!d || z->n_segs <= LZ_SEG_MAX_OWNED) {
+        return;
+    }
+    /* retire the whole chain first, then write the base */
+    {
+        uint32_t cur = (uint32_t)z->seg_tail;
+        while (cur != LZ_SEG_RETIRED) {
+            LZSeg *s = &lz_segs[cur];
+            uint32_t nx = s->next;
+            s->owner = LZ_SEG_RETIRED;
+            cur = nx;
+        }
+    }
+    z->seg_tail = -1;
+    z->n_segs = 0;
+    baseidx = lz_nsegs;
+    base = lz_seg_new(zid);
+    base->next = LZ_SEG_RETIRED;
+    z->seg_tail = (int32_t)baseidx;
+    z->n_segs = 1;
+    base_lpn = (uint64_t)zid * (n->zone_size / spp);
+    for (w = 0; w < d->nwords && base->used + 1 < LZ_SEG_RECORDS; w++) {
+        uint64_t word = d->sbit[w];
+        while (word && base->used + 1 < LZ_SEG_RECORDS) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(word);
+            uint32_t slot = w * 64 + bit;
+            uint64_t lpn = base_lpn + slot;
+            uint64_t src = 0;
+            word &= word - 1;
+            if (!lz_dir_get(d, n, zid, lpn, &src, NULL)) {
+                continue;
+            }
+            base->rec[base->used].type = LZ_REC_DREF;
+            base->rec[base->used].zid = zid;
+            base->rec[base->used].gen = z->gen;
+            base->rec[base->used].owner = lpn;
+            base->rec[base->used].src = src;
+            base->rec[base->used].fp = 0;
+            base->used++;
+        }
+    }
+    LZ.n_compactions++;
 }
 
 static uint32_t lz_lpn_zone(FemuCtrl *n, uint64_t lpn)
@@ -834,9 +937,15 @@ static uint32_t lz_lpn_zone(FemuCtrl *n, uint64_t lpn)
 
 static void lz_replay_locked(FemuCtrl *n, uint64_t from, int count_stale)
 {
-    uint64_t i;
-    for (i = from; i < lz_flog_n; i++) {
-        LZRec *r = &lz_flog[i];
+    uint32_t si;
+    for (si = (uint32_t)from; si < lz_nsegs; si++) {
+        LZSeg *seg = &lz_segs[si];
+        uint32_t ri;
+        if (seg->owner == LZ_SEG_RETIRED) {
+            continue;
+        }
+        for (ri = 0; ri < seg->used; ri++) {
+        LZRec *r = &seg->rec[ri];
         LZZone *z;
         if (r->zid >= (uint32_t)LZ.n_zones) {
             lz_ensure_zone(n, (int)r->zid);
@@ -883,6 +992,7 @@ static void lz_replay_locked(FemuCtrl *n, uint64_t from, int count_stale)
         }
         default:
             break;
+        }
         }
     }
 }
@@ -934,7 +1044,7 @@ void lz_crash_recover(FemuCtrl *n)
     }
 
     /* (3) replay the log written since the checkpoint */
-    lz_replay_locked(n, lz_flog_ckpt, 1);
+    lz_replay_locked(n, lz_seg_watermark, 1);
 
     /* (4) invariant: no descriptor may resolve into a dead zone */
     LZ.n_dangling = 0;
@@ -1205,6 +1315,9 @@ static void lz_seal_zone(FemuCtrl *n, int zid)
     }
     LZ.md_write_bytes += pages * 4096;
     LZ.md_pages_written += pages;
+    /* the zone is now read-only: fold its reference-log chain into a
+     * base segment (base + at most four unmerged segments) */
+    lz_seg_compact(n, zid);
 }
 
 int lz_pick_zone(FemuCtrl *n, uint32_t lsh)
@@ -1224,6 +1337,20 @@ int lz_pick_zone(FemuCtrl *n, uint32_t lsh)
         LZ.lineage[g][0] = zid;
         if (LZ.nlin[g] < LZ_LINEAGE_DEPTH) {
             LZ.nlin[g]++;
+        }
+    }
+    {
+        uint32_t empty = 0;
+        for (i = 0; i < (int)n->num_zones; i++) {
+            if (zns_get_zone_state(&n->zone_array[i]) ==
+                NVME_ZONE_STATE_EMPTY) {
+                empty++;
+            }
+        }
+        if (empty <= LZ_RESERVE_ZONES) {
+            /* replenish the reserve pool by finishing deferred resets */
+            zns_poll_pending(n, 0);
+            LZ.n_reserve_refills++;
         }
     }
     for (i = 0; i < (int)n->num_zones; i++) {
@@ -2070,7 +2197,19 @@ int lz_checkpoint(FemuCtrl *n, int op, int type, LZCkptInfo *info)
         }
         qemu_mutex_unlock(&lz_lock);
         lz_ckpt_len = len;
-        lz_flog_ckpt = lz_flog_n;   /* replay starts here after a crash */
+        lz_seg_watermark = lz_nsegs;  /* replay starts here after a crash */
+        {
+            /* Close every tail segment at the checkpoint boundary: a
+             * segment straddling it would receive post-checkpoint records
+             * at an index below the watermark and replay would skip them. */
+            uint32_t zi2;
+            for (zi2 = 0; zi2 < (uint32_t)LZ.n_zones; zi2++) {
+                LZZone *zz = &LZ.zones[zi2];
+                if (zz->seg_tail >= 0) {
+                    lz_segs[zz->seg_tail].closed = 1;
+                }
+            }
+        }
         info->ckpt_bytes = (uint32_t)len;
     } else {
         if (!lz_ckpt_buf || lz_ckpt_len < sizeof(LZCkpt)) {

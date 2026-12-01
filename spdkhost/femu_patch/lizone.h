@@ -64,6 +64,7 @@ enum {
     LZ_ZSTATE_PENDING = 3,  /* reset deferred: incoming refs outstanding */
 };
 
+#define LZ_RESERVE_ZONES    2   /* pre-opened appendable zones kept spare */
 #define LZ_MAX_GROUPS       32
 #define LZ_LINEAGE_DEPTH    8
 #define LZ_LSH_BITS         24
@@ -179,6 +180,8 @@ typedef struct LZZone {
     uint32_t shard_entries;
     uint32_t md_tail_pages;   /* pages reserved at the zone tail for md   */
     uint32_t gen;             /* generation: bumped on physical reset     */
+    int32_t  seg_tail;        /* tail of this zone's segment chain        */
+    uint32_t n_segs;          /* segments owned (bounded by compaction)   */
     void     *xorf;           /* xor filter bytes over the sealed keys    */
     uint32_t xorf_m;          /* filter slots (3 equal blocks)            */
     uint32_t xorf_seed;
@@ -271,6 +274,9 @@ typedef struct LZCtrl {
     uint64_t n_dseg_allocs;
     uint64_t n_migrations;
     uint64_t n_xor_filters;
+    uint64_t n_compactions;
+    uint64_t n_seg_allocs;
+    uint64_t n_reserve_refills;
 } LZCtrl;
 
 /* ---- API used by zns.c / zftl.c ---- */
