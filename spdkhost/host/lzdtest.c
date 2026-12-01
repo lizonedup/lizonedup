@@ -579,7 +579,7 @@ static int do_t7w(const char *tag)
                                              FAMS * (size_t)PPV);
     uint64_t uniq = 0, writes = 0, seed_ctr = 1;
     int f, v, k;
-    lzd_stats st;
+    lzd_stats st, st0;
 
     for (f = 0; f < FAMS; f++) {
         for (k = 0; k < PPV; k++) {
@@ -587,6 +587,7 @@ static int do_t7w(const char *tag)
             content[f][k].fresh = 1;
         }
     }
+    lzd_get_stats(g_ctx, &st0);   /* measure THIS workload only */
     for (v = 0; v < versions; v++) {
         for (f = 0; f < FAMS; f++) {
             for (k = 0; k < PPV; k++) {
@@ -612,11 +613,16 @@ static int do_t7w(const char *tag)
     }
     lzd_get_stats(g_ctx, &st);
     double exp_rate = v ? (double)(writes - uniq) / writes : 0;
-    printf("T7 %s writes=%" PRIu64 " uniq=%" PRIu64 " exp_dup=%.4f "
-           "dev_hit=%.4f phys=%" PRIu64 "\n",
-           tag, writes, uniq, exp_rate,
-           st.n_writes ? (double)st.n_hits / st.n_writes : 0,
-           st.data_pages_programmed);
+    {
+        uint64_t dw = st.n_writes - st0.n_writes;
+        uint64_t dh = st.n_hits - st0.n_hits;
+        uint64_t dp = st.data_pages_programmed - st0.data_pages_programmed;
+        printf("T7 %s writes=%" PRIu64 " uniq=%" PRIu64 " exp_dup=%.4f "
+               "dev_hit=%.4f phys=%" PRIu64 " fpcol=%" PRIu64 "\n",
+               tag, writes, uniq, exp_rate,
+               dw ? (double)dh / dw : 0, dp,
+               st.n_fp_collision - st0.n_fp_collision);
+    }
     fflush(stdout);
 
     spdk_dma_free(pg);

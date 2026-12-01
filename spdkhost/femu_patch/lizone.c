@@ -492,6 +492,131 @@ static size_t   lz_ckpt_len;
 
 static lz_map *lz_dseg(FemuCtrl *n, uint32_t zid, int create);
 
+
+/* ------------------------------------------------------------------ */
+/* spdkhost (B9): xor filter built at seal time.
+ * A 3-block xor filter stores one byte per key (plus load factor):
+ * lookup hashes the key to one slot in each block and compares the xor
+ * of the three stored bytes with the key fingerprint.  False positives
+ * are possible (handled by the shard lookup), false negatives are not --
+ * which is what a membership filter may never do.                    */
+
+static uint8_t lz_xor_fp(uint64_t h)
+{
+    uint8_t f = (uint8_t)((h >> 32) ^ (h >> 40) ^ (h >> 56));
+    return f ? f : 1;
+}
+
+static void lz_xor_slots(uint64_t key, uint32_t nblk, uint32_t seed,
+                         uint32_t *s0, uint32_t *s1, uint32_t *s2)
+{
+    uint64_t h = lz_mix64(key ^ (0x9E3779B97F4A7C15ULL * seed));
+    *s0 = (uint32_t)(h % nblk);
+    *s1 = nblk + (uint32_t)((h >> 21) % nblk);
+    *s2 = 2 * nblk + (uint32_t)((h >> 42) % nblk);
+}
+
+/* returns m (slots) or 0 on failure; the caller keeps the old filter */
+static uint32_t lz_xor_build(LZZone *z, const uint64_t *fps, uint32_t n,
+                             uint8_t **out)
+{
+    uint32_t m, nblk, seed, attempt;
+    uint8_t *bytes = NULL;
+    int32_t *cnt = NULL;
+    uint64_t *stk_key = NULL;
+    uint32_t *stk_idx = NULL;
+    int32_t *stk_slot = NULL;
+    uint32_t nstack;
+
+    if (n == 0) {
+        return 0;
+    }
+    m = (uint32_t)(n * 1.23f) + 3;
+    nblk = (m + 2) / 3;
+    m = nblk * 3;
+    bytes = g_malloc0(m);
+    cnt = g_malloc0(sizeof(int32_t) * m);
+    stk_key = g_malloc(sizeof(uint64_t) * n);
+    stk_idx = g_malloc(sizeof(uint32_t) * n);
+    stk_slot = g_malloc(sizeof(int32_t) * n);
+    for (attempt = 0; attempt < 8; attempt++) {
+        uint32_t i, s0, s1, s2, remaining;
+        seed = attempt * 0x9E3779B1u + 1;
+        memset(cnt, 0, sizeof(int32_t) * m);
+        nstack = 0;
+        for (i = 0; i < n; i++) {
+            lz_xor_slots(fps[i], nblk, seed, &s0, &s1, &s2);
+            cnt[s0]++; cnt[s1]++; cnt[s2]++;
+        }
+        /* simple iterative peeling: repeat until no singleton remains */
+        {
+            uint8_t *done = g_malloc0(n);
+            uint32_t peeled = 0;
+            int changed = 1;
+            while (changed) {
+                changed = 0;
+                for (i = 0; i < n; i++) {
+                    if (done[i]) {
+                        continue;
+                    }
+                    lz_xor_slots(fps[i], nblk, seed, &s0, &s1, &s2);
+                    if (cnt[s0] == 1 || cnt[s1] == 1 || cnt[s2] == 1) {
+                        int32_t slot = (cnt[s0] == 1) ? (int32_t)s0 :
+                                       (cnt[s1] == 1) ? (int32_t)s1 :
+                                                        (int32_t)s2;
+                        stk_key[peeled] = fps[i];
+                        stk_idx[peeled] = i;
+                        stk_slot[peeled] = slot;
+                        peeled++;
+                        done[i] = 1;
+                        cnt[s0]--; cnt[s1]--; cnt[s2]--;
+                        changed = 1;
+                    }
+                }
+            }
+            g_free(done);
+            if (peeled == n) {
+                /* assign in reverse order */
+                int32_t k;
+                memset(bytes, 0, m);
+                for (k = (int32_t)peeled - 1; k >= 0; k--) {
+                    uint64_t key = stk_key[k];
+                    uint32_t s0b, s1b, s2b;
+                    lz_xor_slots(key, nblk, seed, &s0b, &s1b, &s2b);
+                    bytes[stk_slot[k]] = lz_xor_fp(key) ^
+                        bytes[s0b] ^ bytes[s1b] ^ bytes[s2b];
+                }
+                z->xorf_m = m;
+                z->xorf_seed = seed;
+                *out = bytes;
+                g_free(cnt);
+                g_free(stk_key);
+                g_free(stk_idx);
+                g_free(stk_slot);
+                return m;
+            }
+        }
+    }
+    g_free(bytes);
+    g_free(cnt);
+    g_free(stk_key);
+    g_free(stk_idx);
+    g_free(stk_slot);
+    return 0;
+}
+
+static int lz_xor_may(LZZone *z, uint64_t key)
+{
+    uint32_t nblk, s0, s1, s2;
+    const uint8_t *b = (const uint8_t *)z->xorf;
+    if (!b || !z->xorf_m) {
+        return 1;
+    }
+    nblk = z->xorf_m / 3;
+    lz_xor_slots(key, nblk, z->xorf_seed, &s0, &s1, &s2);
+    return (b[s0] ^ b[s1] ^ b[s2]) == lz_xor_fp(key);
+}
+
 /* ------------------------------------------------------------------ */
 /* spdkhost (B2): crash injection and recovery.
  *
@@ -871,6 +996,31 @@ static void lz_seal_zone(FemuCtrl *n, int zid)
     idx_bytes = (uint64_t)z->used * 22;
     flt_bytes = (uint64_t)z->used * 9.84 / 8 + 64;
     pages = (idx_bytes + flt_bytes + 4095) / 4096;
+    /* B9: build the xor filter over this zone's keys */
+    if (z->used > 0 && z->tab) {
+        uint64_t *kfps = g_malloc(sizeof(uint64_t) * z->used);
+        uint32_t i, k = 0;
+        uint8_t *xb = NULL;
+        for (i = 0; i < z->cap; i++) {
+            if (z->tab[i].fp) {
+                kfps[k++] = z->tab[i].fp;
+            }
+        }
+        if (lz_xor_build(z, kfps, k, &xb)) {
+            uint32_t bad = 0, j;
+            g_free(z->xorf);
+            z->xorf = xb;
+            LZ.n_xor_filters++;
+            for (j = 0; j < z->cap; j++) {
+                if (z->tab[j].fp && !lz_xor_may(z, z->tab[j].fp)) {
+                    bad++;
+                }
+            }
+            femu_log("LZXOR zid=%d keys=%u m=%u bad=%u%s", zid, k,
+                     z->xorf_m, bad, (const char *)"\n");
+        }
+        g_free(kfps);
+    }
     /* B9: materialise the immutable identity shard (sorted by fp) and
      * its root, as the paper describes for seal time. */
     if (z->used > 0 && z->tab) {
@@ -1096,7 +1246,11 @@ uint64_t lz_decide_write_hint(FemuCtrl *n, NvmeRequest *req, uint32_t zone_idx,
                     break;
                 }
             }
-            if (!lz_bloom_may(z, fp)) {
+            if (z->state != 0) {
+                if (!lz_xor_may(z, fp)) {
+                    continue;
+                }
+            } else if (!lz_bloom_may(z, fp)) {
                 continue;
             }
             if (z->state != 0) {
@@ -1566,6 +1720,9 @@ void lz_on_zone_reset(FemuCtrl *n, uint32_t zone_idx)
                LZ.zones[zone_idx].bloom_bits / 8);
         LZ.zones[zone_idx].bloom_keys = 0;
     }
+    g_free(LZ.zones[zone_idx].xorf);
+    LZ.zones[zone_idx].xorf = NULL;
+    LZ.zones[zone_idx].xorf_m = 0;
     LZ.zones[zone_idx].used = 0;
     qemu_mutex_unlock(&lz_lock);
 }

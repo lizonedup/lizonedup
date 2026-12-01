@@ -179,6 +179,9 @@ typedef struct LZZone {
     uint32_t shard_entries;
     uint32_t md_tail_pages;   /* pages reserved at the zone tail for md   */
     uint32_t gen;             /* generation: bumped on physical reset     */
+    void     *xorf;           /* xor filter bytes over the sealed keys    */
+    uint32_t xorf_m;          /* filter slots (3 equal blocks)            */
+    uint32_t xorf_seed;
     void     *dseg;           /* per-zone segment directory (lz_map *)    */
 } LZZone;
 
@@ -267,6 +270,7 @@ typedef struct LZCtrl {
     uint64_t n_dangling;
     uint64_t n_dseg_allocs;
     uint64_t n_migrations;
+    uint64_t n_xor_filters;
 } LZCtrl;
 
 /* ---- API used by zns.c / zftl.c ---- */
