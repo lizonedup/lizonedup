@@ -187,7 +187,7 @@ identity root at seal, xor filter for sealed zones, RESET_INTENT records,
 zone generation (stale-record rejection), 0.4% metadata tail per zone,
 and crash recovery by checkpoint reload + log replay.
 
-Test totals: default mode t1-t5/t9/t11/t13 + t7w = **191/191**;
+Test totals: default mode t1-t5/t9/t11/t13 + t7w = **196/196**;
 migration mode t1/t5/t11/t13/t14 = **9/9**; retention mode t12 = 7/7.
 
 ## Reproduce
