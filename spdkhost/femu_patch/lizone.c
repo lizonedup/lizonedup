@@ -1169,6 +1169,34 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
     qemu_mutex_unlock(&lz_lock);
 }
 
+int lz_ret_existing(FemuCtrl *n)
+{
+    return lz_inited && LZ.enabled && n->zns_params.lz_ret_existing;
+}
+
+/* A hit that the device reports by returning the SOURCE LBA does not
+ * create a descriptor, so the reference count it provisionally took and
+ * the hit counter must be rolled back. */
+void lz_cancel_hit(FemuCtrl *n, uint32_t owner_zone, uint64_t src_lpn)
+{
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
+    uint32_t src_zone;
+    if (!lz_inited || !LZ.enabled) {
+        return;
+    }
+    qemu_mutex_lock(&lz_lock);
+    /* the duplicate WAS detected, so n_hits keeps it; only the
+     * provisional reference (and nothing else) is rolled back */
+    src_zone = lz_zone_of_lba(n, src_lpn * spp);
+    if (src_zone != owner_zone) {
+        lz_ensure_zone(n, src_zone);
+        if (LZ.zones[src_zone].incoming_refs > 0) {
+            LZ.zones[src_zone].incoming_refs--;
+        }
+    }
+    qemu_mutex_unlock(&lz_lock);
+}
+
 int lz_pending_due(FemuCtrl *n)
 {
     int i, r = 0;

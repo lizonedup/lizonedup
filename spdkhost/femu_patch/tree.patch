@@ -10,7 +10,7 @@
                               'lib/pqueue.c', 'lib/rte_ring.c',
                               'backend/dram.c'))
 --- a/hw/femu/nvme.h	2026-06-09 21:42:36.277243005 +0800
-+++ b/hw/femu/nvme.h	2026-11-18 09:19:35.715147999 +0800
++++ b/hw/femu/nvme.h	2026-12-01 12:19:33.294818348 +0800
 @@ -1337,6 +1337,15 @@
      int             dsm_nr_ranges;
      uint32_t        dsm_attributes;
@@ -27,7 +27,7 @@
      /* FDP (Flexible Data Placement) */
      uint16_t        fdp_dspec;
      uint8_t         fdp_dtype;
-@@ -1529,6 +1538,11 @@
+@@ -1529,6 +1538,12 @@
      uint8_t  zns_num_plane;
      uint8_t  zns_num_blk;
      int zns_flash_type;
@@ -36,12 +36,13 @@
 +    uint8_t  lz_sha_hw;       /* 1 = hardware SHA engine                */
 +    uint8_t  lz_fallback;     /* 1 = dedup on host-routed zone_append   */
 +    uint32_t lz_max_open_zones; /* 0 = unlimited AOR limits             */
++    uint8_t  lz_ret_existing;   /* 1 = a hit returns the source LBA     */
  } ZNSCtrlParams;
  
  typedef struct CsdCtrlParams {
 --- a/hw/femu/femu.c	2026-06-09 21:42:36.275845749 +0800
-+++ b/hw/femu/femu.c	2026-11-18 09:19:35.715301063 +0800
-@@ -977,6 +977,12 @@
++++ b/hw/femu/femu.c	2026-12-01 12:19:33.295111751 +0800
+@@ -977,6 +977,14 @@
      DEFINE_PROP_UINT8("zns_num_plane", FemuCtrl, zns_params.zns_num_plane, 2),
      DEFINE_PROP_UINT8("zns_num_blk", FemuCtrl, zns_params.zns_num_blk, 32),
      DEFINE_PROP_INT32("zns_flash_type", FemuCtrl, zns_params.zns_flash_type, QLC),
@@ -51,6 +52,8 @@
 +    DEFINE_PROP_UINT8("lz_fallback", FemuCtrl, zns_params.lz_fallback, 0),
 +    DEFINE_PROP_UINT32("lz_max_open_zones", FemuCtrl,
 +                       zns_params.lz_max_open_zones, 0),
++    DEFINE_PROP_UINT8("lz_ret_existing", FemuCtrl,
++                      zns_params.lz_ret_existing, 0),
      DEFINE_PROP_INT32("secsz", FemuCtrl, bb_params.secsz, 512),
      DEFINE_PROP_INT32("secs_per_pg", FemuCtrl, bb_params.secs_per_pg, 8),
      DEFINE_PROP_INT32("pgs_per_blk", FemuCtrl, bb_params.pgs_per_blk, 256),
@@ -78,7 +81,7 @@
          if (status != NVME_SUCCESS) {
              /* Clean up DSM ranges on error */
 --- a/hw/femu/zns/zns.h	2026-06-09 21:42:36.278122145 +0800
-+++ b/hw/femu/zns/zns.h	2026-11-18 09:31:03.823233501 +0800
++++ b/hw/femu/zns/zns.h	2026-12-01 11:53:14.783227448 +0800
 @@ -41,7 +41,7 @@
  /**
   * just to emulate very small read/write latency
@@ -99,17 +102,18 @@
  
  struct zns_blk {
      int nand_type;
-@@ -381,4 +385,8 @@
+@@ -381,4 +385,9 @@
  void zns_ns_shutdown(NvmeNamespace *ns);
  void zns_ns_cleanup(NvmeNamespace *ns);
  
 +/* spdkhost: physically complete a deferred (reset-pending) zone reset */
 +uint64_t zns_finish_deferred_reset(FemuCtrl *n, uint32_t zone_idx,
 +                                   uint64_t stime);
++void zns_poll_pending(FemuCtrl *n, uint64_t stime);
 +
  #endif
 --- a/hw/femu/zns/zns.c	2026-06-09 21:42:36.278122145 +0800
-+++ b/hw/femu/zns/zns.c	2026-11-18 12:54:58.387961721 +0800
++++ b/hw/femu/zns/zns.c	2026-12-01 12:19:33.295277753 +0800
 @@ -1,4 +1,5 @@
  #include "./zns.h"
 +#include "lizone.h"
@@ -138,7 +142,15 @@
      FemuCtrl *n = ns->ctrl;
      struct zns_ssd *zns = n->zns;
      uint32_t zone_idx = zns_zone_idx(ns, zone->d.zslba);
-@@ -528,7 +532,7 @@
+@@ -520,6 +524,7 @@
+         zns_aor_dec_active(ns);
+         /* fall through */
+     case NVME_ZONE_STATE_FULL:
++    case NVME_ZONE_STATE_READ_ONLY:   /* B8: finalising a deferred reset */
+         zone->w_ptr = zone->d.zslba;
+         zone->d.wp = zone->w_ptr;
+         zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_EMPTY);
+@@ -528,7 +533,7 @@
          break;
      }
  
@@ -147,7 +159,7 @@
  
      /* Reset write pointer if this was the active zone */
      if (zns->active_zone == zone_idx) {
-@@ -539,6 +543,22 @@
+@@ -539,6 +544,37 @@
      return erase_latency;
  }
  
@@ -157,6 +169,21 @@
 +}
 +
 +/* spdkhost: complete a deferred reset after its incoming count hit zero */
++/* spdkhost (A2): service deferred resets from any path, not only DSM */
++void zns_poll_pending(FemuCtrl *n, uint64_t stime)
++{
++    int pz;
++    if (!lz_is_enabled(n)) {
++        return;
++    }
++    if (lz_pending_due(n) == 0) {
++        return;
++    }
++    while ((pz = lz_pop_finalize_zone(n)) >= 0) {
++        zns_finish_deferred_reset(n, (uint32_t)pz, stime);
++    }
++}
++
 +uint64_t zns_finish_deferred_reset(FemuCtrl *n, uint32_t zone_idx,
 +                                   uint64_t stime)
 +{
@@ -170,7 +197,7 @@
  typedef uint16_t (*op_handler_t)(NvmeNamespace *, NvmeZone *, NvmeZoneState,
                                   NvmeRequest *);
  
-@@ -627,6 +647,7 @@
+@@ -627,6 +663,7 @@
  static uint16_t zns_reset_zone(NvmeNamespace *ns, NvmeZone *zone,
                                 NvmeZoneState state, NvmeRequest *req)
  {
@@ -178,7 +205,7 @@
      uint64_t erase_lat = 0;
  
      switch (state) {
-@@ -641,6 +662,22 @@
+@@ -641,6 +678,38 @@
          return NVME_ZONE_INVAL_TRANSITION;
      }
  
@@ -189,6 +216,22 @@
 +             * The command completes immediately; cdw0 carries the
 +             * LZ_RESET_DEFERRED marker.  Data stays readable; appends
 +             * are rejected until the reset finalizes.                   */
++            /* B8: the host must see the deferral in zone report --
++             * transition the zone to READ_ONLY; data stays readable,
++             * appends are rejected, and finalisation moves it to EMPTY. */
++            switch (zns_get_zone_state(zone)) {
++            case NVME_ZONE_STATE_EXPLICITLY_OPEN:
++                /* fall through */
++            case NVME_ZONE_STATE_IMPLICITLY_OPEN:
++                zns_aor_dec_open(ns);
++                /* fall through */
++            case NVME_ZONE_STATE_CLOSED:
++                zns_aor_dec_active(ns);
++                /* fall through */
++            default:
++                break;
++            }
++            zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_READ_ONLY);
 +            ((NvmeZonedResult *)&req->cqe)->slba =
 +                cpu_to_le64(LZ_RESET_DEFERRED);
 +            req->reqlat = 20000;   /* RESET_INTENT record + UREF scan */
@@ -201,7 +244,7 @@
      erase_lat = zns_aio_zone_reset_cb(req, zone);
  
      req->reqlat = erase_lat;
-@@ -861,6 +898,12 @@
+@@ -861,6 +930,12 @@
      if(req->is_write)
      {
          zone = zns_get_zone_by_slba(ns, slba);
@@ -214,7 +257,7 @@
          status = zns_check_zone_write(n, ns, zone, slba, nlb, append);
          if (status) {
              femu_err("Misao check zone write failed with status (%u)\n",status);
-@@ -905,6 +948,13 @@
+@@ -905,6 +980,13 @@
      req->status = NVME_SUCCESS;
      req->nlb = nlb;
  
@@ -228,7 +271,7 @@
      backend_rw(n->mbe, &req->qsg, &data_offset, req->is_write);
  
      if(req->is_write)
-@@ -1167,10 +1217,147 @@
+@@ -1167,10 +1249,181 @@
      }
  }
  
@@ -309,12 +352,21 @@
 +
 +    req->is_write = 1;
 +    req->nlb = nlb;
-+    req->slba = zone->w_ptr;                 /* the assigned LBA */
-+    res->slba = zns_advance_zone_wp(ns, zone, nlb);
++    req->slba = zone->w_ptr;                 /* tentative slot */
 +
-+    /* dedup decision FIRST: it reads the payload through the qsg, and
-+     * backend_rw destroys the sglist when it copies the data           */
++    /* Decide before allocating the slot: a hit may be reported by
++     * returning the existing copy's LBA, in which case no logical slot
++     * is consumed and nothing is programmed.                           */
 +    req->lz_md_lat_ns = lz_decide_write(n, req, zone_idx);
++    if (req->lz_hit && lz_ret_existing(n)) {
++        uint64_t src_lba = (uint64_t)req->lz_src_lpn * spp;
++        lz_cancel_hit(n, zone_idx, req->lz_src_lpn);
++        req->lz_hit = 2;              /* no slot, no program, no DREF   */
++        res->slba = src_lba;
++        lz_note_dup_append(n);
++        return NVME_SUCCESS;
++    }
++    res->slba = zns_advance_zone_wp(ns, zone, nlb);
 +
 +    /* data lands in the memory backend: reads stay correct even for
 +     * descriptor-backed slots; the NAND program is suppressed later in
@@ -373,15 +425,26 @@
 +        return zns_stats_cmd(n, req);
 +    case LZ_CMD_ZONE_QUERY:
 +        return zns_zone_query_cmd(n, req);
++    case LZ_CMD_ZONE_ATTR: {
++        /* B7/spdkhost: per-zone attributes (dedup-eligible / host-owned) */
++        NvmeCmd *c = (NvmeCmd *)&req->cmd;
++        uint32_t zid = le32_to_cpu(c->cdw10);
++        uint32_t attr = le32_to_cpu(c->cdw11);
++        if (zid >= n->num_zones) {
++            return NVME_INVALID_FIELD | NVME_DNR;
++        }
++        lz_set_zone_attr(n, zid, attr);
++        return NVME_SUCCESS;
++    }
 +    case LZ_CMD_CHECKPOINT: {
-+        /* E3: route-table checkpoint save/restore; cdw10 = 0 save / 1
-+         * restore; optional dptr receives the LZCkptInfo blob          */
 +        NvmeCmd *c = (NvmeCmd *)&req->cmd;
 +        uint64_t prp1 = le64_to_cpu(c->dptr.prp1);
 +        uint64_t prp2 = le64_to_cpu(c->dptr.prp2);
 +        LZCkptInfo ck;
-+        lz_checkpoint(n, le32_to_cpu(c->cdw10) & 1, &ck);
-+        lz_dump_stats(n);
++        {
++            uint32_t cdw = le32_to_cpu(c->cdw10);
++            lz_checkpoint(n, cdw & 1, (cdw >> 1) & 1, &ck);
++        }
 +        if (prp1) {
 +            dma_read_prp(n, (uint8_t *)&ck, sizeof(ck), prp1, prp2);
 +        }
@@ -390,7 +453,7 @@
      case NVME_CMD_READ:
      case NVME_CMD_WRITE:
          return zns_nvme_rw(n, ns, cmd, req,false);
-@@ -1322,8 +1509,8 @@
+@@ -1322,8 +1575,8 @@
      n->zone_size_bs = zns->num_ch*zns->num_lun*zns->num_plane*zns->num_page*ZNS_PAGE_SIZE;
      n->zone_cap_bs = 0;
      n->cross_zone_read = false;
@@ -401,7 +464,7 @@
      n->zd_extension_size = 0;
  
      return 0;
-@@ -1361,6 +1548,12 @@
+@@ -1361,6 +1614,12 @@
      }
  
      zns_init_zone_identify(n, ns, 0);
@@ -415,7 +478,7 @@
  
  static void zns_exit(FemuCtrl *n)
 --- a/hw/femu/zns/zftl.c	2026-06-09 21:42:36.277994598 +0800
-+++ b/hw/femu/zns/zftl.c	2026-11-18 13:09:17.400750923 +0800
++++ b/hw/femu/zns/zftl.c	2026-12-01 12:19:33.295445173 +0800
 @@ -1,4 +1,5 @@
  #include "zns.h"
 +#include "lizone.h"
@@ -444,7 +507,7 @@
          if(zns->cache.write_cache[wcidx].used==zns->cache.write_cache[wcidx].cap)
          {
              ftl_debug("[W] flush wc %d (%u/%u)\n",wcidx,(int)zns->cache.write_cache[wcidx].used,(int)zns->cache.write_cache[wcidx].cap);
-@@ -455,19 +462,71 @@
+@@ -455,19 +462,83 @@
              }
  
              ftl_assert(req);
@@ -465,10 +528,22 @@
 +                case LZ_CMD_DUP_APPEND:
 +                    /* Fall through */
                  case NVME_CMD_WRITE:
++                    if (req->lz_hit == 2) {
++                        /* hit reported by returning the source LBA: no
++                         * slot was consumed and no page is programmed  */
++                        lat = req->lz_md_lat_ns;
++                        break;
++                    }
                      lat = zns_write(zns, req);
 +                    if (lz_is_enabled(n) && req->lz_zone) {
 +                        lat += req->lz_md_lat_ns;      /* controller compute */
 +                        lat += lz_write_ftl(zns, req); /* DREF/INS NAND md   */
++                    }
++                    if (lz_is_enabled(n)) {
++                        static uint32_t poll_tick;
++                        if ((poll_tick++ & 0xFF) == 0) {
++                            zns_poll_pending(n, req->stime);
++                        }
 +                    }
                      break;
 -                case NVME_CMD_READ:

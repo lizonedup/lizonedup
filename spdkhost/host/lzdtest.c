@@ -807,6 +807,33 @@ static int do_t9(void)
 
 
 
+
+/* ---------------- t12: a hit returns the existing copy's LBA -------- */
+static int do_t12(void)
+{
+    uint8_t *pg = spdk_dma_zmalloc(LZD_PAGE, 4096, NULL);
+    uint64_t l1 = 0, l2 = 0;
+    lzd_stats s0, s1;
+
+    lzd_get_stats(g_ctx, &s0);
+    fill_page(0xD1D1, pg);
+    check(wr(g_ctx, pg, &l1) == 0, "t12 first append");
+    fill_page(0xD1D1, pg);
+    check(wr(g_ctx, pg, &l2) == 0, "t12 duplicate append");
+    lzd_get_stats(g_ctx, &s1);
+    check(l1 == l2,
+          "duplicate returns the existing LBA (first=%" PRIu64
+          " second=%" PRIu64 ")", l1, l2);
+    check(s1.n_hits - s0.n_hits == 1, "one hit recorded");
+    check(s1.data_pages_programmed - s0.data_pages_programmed == 1,
+          "only the first copy is programmed");
+    check(s1.desc_total == s0.desc_total,
+          "no descriptor is created in this mode");
+    check(verify_read(g_ctx, l1, 0xD1D1) == 0, "source reads back");
+    spdk_dma_free(pg);
+    return 0;
+}
+
 /* ---------------- t11: vendor attributes + READ_ONLY reporting ------- */
 static int zone_report_one(struct lzd_ctx *c, uint32_t zid, lzd_zone_desc *out)
 {
@@ -1140,6 +1167,7 @@ int main(int argc, char **argv)
         else if (!strcmp(tok, "t9")) do_t9();
         else if (!strcmp(tok, "t10")) do_t10();
         else if (!strcmp(tok, "t11")) do_t11();
+        else if (!strcmp(tok, "t12")) do_t12();
         else if (!strcmp(tok, "bench")) do_bench(qd, npages);
         else { fprintf(stderr, "unknown test %s\n", tok); usage(); return 1; }
     }

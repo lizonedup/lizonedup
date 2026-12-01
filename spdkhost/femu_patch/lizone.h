@@ -277,6 +277,8 @@ float lz_page_cr(FemuCtrl *n, NvmeRequest *req, uint32_t page_in_req);
     /* compression ratio of one 4 KiB page (balloon/combo)             */
 void lz_on_zone_reset(FemuCtrl *n, uint32_t zone_idx);
 int  lz_pending_due(FemuCtrl *n);
+int  lz_ret_existing(FemuCtrl *n);
+void lz_cancel_hit(FemuCtrl *n, uint32_t owner_zone, uint64_t src_lpn);
 void lz_set_zone_attr(FemuCtrl *n, uint32_t zid, uint32_t attr);
 uint32_t lz_get_zone_attr(FemuCtrl *n, uint32_t zid);
 void lz_on_zone_seal(FemuCtrl *n, uint32_t zone_idx);

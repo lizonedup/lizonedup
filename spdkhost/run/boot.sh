@@ -26,6 +26,7 @@ OPT="-device femu,devsz_mb=${DEVSZ},namespaces=1"
 OPT="$OPT,zns_num_ch=1,zns_num_lun=1,zns_num_plane=1,zns_num_blk=${NBLK}"
 OPT="$OPT,zns_flash_type=2,femu_mode=3"
 OPT="$OPT,lz_mode=${MODE},lz_r=2,lz_sha_hw=1,lz_fallback=${FB}"
+[ "${RETEX:-0}" != "0" ] && OPT="$OPT,lz_ret_existing=1"
 [ "$MAXOPEN" != "0" ] && OPT="$OPT,lz_max_open_zones=${MAXOPEN}"
 
 cd "$ROOT/FEMU_lzd/build"
