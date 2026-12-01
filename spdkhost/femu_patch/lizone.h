@@ -109,6 +109,8 @@ typedef struct LZStatsBlob {
     uint64_t n_recovered_desc;  /* descriptors rebuilt by log replay       */
     uint64_t n_replay_skipped;  /* stale-generation records rejected       */
     uint64_t n_dangling;        /* descriptors whose source zone is gone   */
+    uint64_t n_migrations;      /* targeted migrations performed           */
+    uint64_t n_dseg_allocs;     /* per-zone segment directories allocated  */
 } LZStatsBlob;
 
 /* checkpoint result blob (LZ_CMD_CHECKPOINT) */
@@ -177,6 +179,7 @@ typedef struct LZZone {
     uint32_t shard_entries;
     uint32_t md_tail_pages;   /* pages reserved at the zone tail for md   */
     uint32_t gen;             /* generation: bumped on physical reset     */
+    void     *dseg;           /* per-zone segment directory (lz_map *)    */
 } LZZone;
 
 typedef struct LZCtrl {
@@ -262,6 +265,8 @@ typedef struct LZCtrl {
     uint64_t n_recovered_desc;
     uint64_t n_replay_skipped;
     uint64_t n_dangling;
+    uint64_t n_dseg_allocs;
+    uint64_t n_migrations;
 } LZCtrl;
 
 /* ---- API used by zns.c / zftl.c ---- */

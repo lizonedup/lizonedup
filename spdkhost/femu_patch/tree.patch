@@ -10,7 +10,7 @@
                               'lib/pqueue.c', 'lib/rte_ring.c',
                               'backend/dram.c'))
 --- a/hw/femu/nvme.h	2026-06-09 21:42:36.277243005 +0800
-+++ b/hw/femu/nvme.h	2026-12-01 12:19:33.294818348 +0800
++++ b/hw/femu/nvme.h	2026-12-01 12:48:31.663213178 +0800
 @@ -1337,6 +1337,15 @@
      int             dsm_nr_ranges;
      uint32_t        dsm_attributes;
@@ -27,7 +27,7 @@
      /* FDP (Flexible Data Placement) */
      uint16_t        fdp_dspec;
      uint8_t         fdp_dtype;
-@@ -1529,6 +1538,12 @@
+@@ -1529,6 +1538,13 @@
      uint8_t  zns_num_plane;
      uint8_t  zns_num_blk;
      int zns_flash_type;
@@ -37,12 +37,13 @@
 +    uint8_t  lz_fallback;     /* 1 = dedup on host-routed zone_append   */
 +    uint32_t lz_max_open_zones; /* 0 = unlimited AOR limits             */
 +    uint8_t  lz_ret_existing;   /* 1 = a hit returns the source LBA     */
++    uint8_t  lz_migrate;        /* 1 = migrate pinned pages on reset    */
  } ZNSCtrlParams;
  
  typedef struct CsdCtrlParams {
 --- a/hw/femu/femu.c	2026-06-09 21:42:36.275845749 +0800
-+++ b/hw/femu/femu.c	2026-12-01 12:19:33.295111751 +0800
-@@ -977,6 +977,14 @@
++++ b/hw/femu/femu.c	2026-12-01 12:48:31.663346222 +0800
+@@ -977,6 +977,16 @@
      DEFINE_PROP_UINT8("zns_num_plane", FemuCtrl, zns_params.zns_num_plane, 2),
      DEFINE_PROP_UINT8("zns_num_blk", FemuCtrl, zns_params.zns_num_blk, 32),
      DEFINE_PROP_INT32("zns_flash_type", FemuCtrl, zns_params.zns_flash_type, QLC),
@@ -54,6 +55,8 @@
 +                       zns_params.lz_max_open_zones, 0),
 +    DEFINE_PROP_UINT8("lz_ret_existing", FemuCtrl,
 +                      zns_params.lz_ret_existing, 0),
++    DEFINE_PROP_UINT8("lz_migrate", FemuCtrl,
++                      zns_params.lz_migrate, 0),
      DEFINE_PROP_INT32("secsz", FemuCtrl, bb_params.secsz, 512),
      DEFINE_PROP_INT32("secs_per_pg", FemuCtrl, bb_params.secs_per_pg, 8),
      DEFINE_PROP_INT32("pgs_per_blk", FemuCtrl, bb_params.pgs_per_blk, 256),
@@ -81,7 +84,7 @@
          if (status != NVME_SUCCESS) {
              /* Clean up DSM ranges on error */
 --- a/hw/femu/zns/zns.h	2026-06-09 21:42:36.278122145 +0800
-+++ b/hw/femu/zns/zns.h	2026-12-01 11:53:14.783227448 +0800
++++ b/hw/femu/zns/zns.h	2026-12-01 12:48:31.663037486 +0800
 @@ -41,7 +41,7 @@
  /**
   * just to emulate very small read/write latency
@@ -102,7 +105,7 @@
  
  struct zns_blk {
      int nand_type;
-@@ -381,4 +385,9 @@
+@@ -381,4 +385,11 @@
  void zns_ns_shutdown(NvmeNamespace *ns);
  void zns_ns_cleanup(NvmeNamespace *ns);
  
@@ -110,10 +113,12 @@
 +uint64_t zns_finish_deferred_reset(FemuCtrl *n, uint32_t zone_idx,
 +                                   uint64_t stime);
 +void zns_poll_pending(FemuCtrl *n, uint64_t stime);
++uint64_t zns_zone_append_internal(FemuCtrl *n, uint32_t zid,
++                                  const uint8_t *data);
 +
  #endif
 --- a/hw/femu/zns/zns.c	2026-06-09 21:42:36.278122145 +0800
-+++ b/hw/femu/zns/zns.c	2026-12-01 12:41:21.889875528 +0800
++++ b/hw/femu/zns/zns.c	2026-12-01 12:48:31.662755083 +0800
 @@ -1,4 +1,5 @@
  #include "./zns.h"
 +#include "lizone.h"
@@ -271,7 +276,7 @@
      backend_rw(n->mbe, &req->qsg, &data_offset, req->is_write);
  
      if(req->is_write)
-@@ -1167,10 +1249,186 @@
+@@ -1167,10 +1249,215 @@
      }
  }
  
@@ -282,6 +287,35 @@
 + * zone, and runs the dedup decision.  cdw0 of the completion carries
 + * the assigned LBA.
 + */
++/* B5: device-internal append used by targeted migration.  The page is
++ * copied into the backend and the zone write pointer advances exactly as
++ * for a host append; no NVMe command is involved. */
++uint64_t zns_zone_append_internal(FemuCtrl *n, uint32_t zid,
++                                  const uint8_t *data)
++{
++    NvmeNamespace *ns = &n->namespaces[0];
++    NvmeZone *zone;
++    uint32_t spp = 4096 / n->zns->lbasz;
++    uint64_t lba, off;
++
++    if (zid >= n->num_zones) {
++        return ~0ULL;
++    }
++    zone = &n->zone_array[zid];
++    if (zone->w_ptr + spp > zns_zone_wr_boundary(zone)) {
++        return ~0ULL;
++    }
++    lba = zone->w_ptr;
++    off = zns_l2b(ns, lba);
++    memcpy((uint8_t *)n->mbe->logical_space + off, data, 4096);
++    zone->w_ptr += spp;
++    zone->d.wp += spp;
++    if (zone->d.wp >= zns_zone_wr_boundary(zone)) {
++        zns_assign_zone_state(ns, zone, NVME_ZONE_STATE_FULL);
++    }
++    return lba;
++}
++
 +static uint16_t zns_dup_append(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 +                               NvmeRequest *req)
 +{
@@ -458,7 +492,7 @@
      case NVME_CMD_READ:
      case NVME_CMD_WRITE:
          return zns_nvme_rw(n, ns, cmd, req,false);
-@@ -1322,8 +1580,8 @@
+@@ -1322,8 +1609,8 @@
      n->zone_size_bs = zns->num_ch*zns->num_lun*zns->num_plane*zns->num_page*ZNS_PAGE_SIZE;
      n->zone_cap_bs = 0;
      n->cross_zone_read = false;
@@ -469,7 +503,7 @@
      n->zd_extension_size = 0;
  
      return 0;
-@@ -1361,6 +1619,12 @@
+@@ -1361,6 +1648,12 @@
      }
  
      zns_init_zone_identify(n, ns, 0);

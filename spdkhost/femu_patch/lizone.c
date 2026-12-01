@@ -66,8 +66,10 @@ static void lzmap_init(lz_map *m)
 static lz_map_ent *lzmap_find(lz_map *m, uint64_t key)
 {
     uint32_t h = (uint32_t)(key ^ (key >> 32)) & (m->cap - 1);
-    while (m->e[h].key || m->e[h].val) {
-        if (m->e[h].key == key && m->e[h].val) {
+    /* occupancy is tracked by seq so that val == 0 is a legal value
+     * (LPN 0 is a perfectly valid descriptor source). */
+    while (m->e[h].seq) {
+        if (m->e[h].key == key) {
             return &m->e[h];
         }
         h = (h + 1) & (m->cap - 1);
@@ -82,10 +84,10 @@ static void lzmap_grow(lz_map *m)
     m->cap *= 2;
     m->e = g_malloc0(sizeof(lz_map_ent) * m->cap);
     for (i = 0; i < ocap; i++) {
-        if (oe[i].key || oe[i].val) {
+        if (oe[i].seq) {
             uint32_t h = (uint32_t)(oe[i].key ^ (oe[i].key >> 32)) &
                          (m->cap - 1);
-            while (m->e[h].key || m->e[h].val) {
+            while (m->e[h].seq) {
                 h = (h + 1) & (m->cap - 1);
             }
             m->e[h] = oe[i];
@@ -101,7 +103,7 @@ static void lzmap_put(lz_map *m, uint64_t key, uint64_t val)
         lzmap_grow(m);
     }
     h = (uint32_t)(key ^ (key >> 32)) & (m->cap - 1);
-    while (m->e[h].key || m->e[h].val) {
+    while (m->e[h].seq) {
         if (m->e[h].key == key) {
             m->e[h].val = val;
             return;
@@ -110,7 +112,7 @@ static void lzmap_put(lz_map *m, uint64_t key, uint64_t val)
     }
     m->e[h].key = key;
     m->e[h].val = val;
-    m->e[h].seq = 0;
+    m->e[h].seq = 1;
     m->used++;
 }
 
@@ -123,11 +125,11 @@ static void lzmap_del(lz_map *m, uint64_t key)
 {
     lz_map_ent *e = lzmap_find(m, key);
     if (e) {
-        e->val = 0;                    /* tombstone via val=0, keep key */
+        e->seq = 0;                    /* free the slot */
     }
 }
 
-static lz_map LZ_global, LZ_seen, LZ_desc;
+static lz_map LZ_global, LZ_seen;
 
 /* ------------------------------------------------------------------ */
 /* hashing                                                             */
@@ -488,6 +490,8 @@ typedef struct LZCkpt {
 static uint8_t *lz_ckpt_buf;
 static size_t   lz_ckpt_len;
 
+static lz_map *lz_dseg(FemuCtrl *n, uint32_t zid, int create);
+
 /* ------------------------------------------------------------------ */
 /* spdkhost (B2): crash injection and recovery.
  *
@@ -565,20 +569,26 @@ static void lz_replay_locked(FemuCtrl *n, uint64_t from, int count_stale)
             lz_tab_insert(z, r->fp, r->owner);
             lz_bloom_add(z, r->fp);
             break;
-        case LZ_REC_DREF:
-            lzmap_put(&LZ_desc, r->owner, r->src);
+        case LZ_REC_DREF: {
+            lz_map *d = lz_dseg(n, lz_lpn_zone(n, r->owner), 1);
+            if (d) {
+                lzmap_put(d, r->owner, r->src);
+            }
             LZ.n_recovered_desc++;
             break;
-        case LZ_REC_UREF:
-            lzmap_del(&LZ_desc, r->owner);
+        }
+        case LZ_REC_UREF: {
+            lz_map *d = lz_dseg(n, lz_lpn_zone(n, r->owner), 0);
+            if (d) {
+                lzmap_del(d, r->owner);
+            }
             break;
+        }
         case LZ_REC_INTENT: {
-            uint64_t k;
-            for (k = 0; k < LZ_desc.cap; k++) {
-                lz_map_ent *e = &LZ_desc.e[k];
-                if (e->val && lz_lpn_zone(n, e->key) == r->zid) {
-                    lzmap_del(&LZ_desc, e->key);
-                }
+            lz_map *d = lz_dseg(n, r->zid, 0);
+            if (d) {
+                memset(d->e, 0, sizeof(lz_map_ent) * d->cap);
+                d->used = 0;
             }
             z->gen++;
             break;
@@ -602,11 +612,14 @@ void lz_crash_recover(FemuCtrl *n)
     LZ.n_replay_skipped = 0;
 
     /* (1) drop every DRAM structure */
-    memset(LZ_desc.e, 0, sizeof(lz_map_ent) * LZ_desc.cap);
-    LZ_desc.used = 0;
     for (zi = 0; zi < LZ.n_zones; zi++) {
         LZZone *z = &LZ.zones[zi];
         z->used = 0;
+        if (z->dseg) {
+            lz_map *d = (lz_map *)z->dseg;
+            memset(d->e, 0, sizeof(lz_map_ent) * d->cap);
+            d->used = 0;
+        }
         if (z->tab) {
             memset(z->tab, 0, sizeof(lz_ent) * z->cap);
         }
@@ -641,19 +654,44 @@ void lz_crash_recover(FemuCtrl *n)
 
     /* (4) invariant: no descriptor may resolve into a dead zone */
     LZ.n_dangling = 0;
-    for (k = 0; k < LZ_desc.cap; k++) {
-        lz_map_ent *e = &LZ_desc.e[k];
-        if (!e->val) {
+    for (zi = 0; zi < LZ.n_zones; zi++) {
+        lz_map *d = (lz_map *)LZ.zones[zi].dseg;
+        if (!d) {
             continue;
         }
-        {
-            uint32_t sz = lz_lpn_zone(n, e->val);
+        for (k = 0; k < d->cap; k++) {
+            lz_map_ent *e = &d->e[k];
+            uint32_t sz;
+            if (!e->seq) {
+                continue;
+            }
+            sz = lz_lpn_zone(n, e->val);
             if (sz >= (uint32_t)LZ.n_zones || LZ.zones[sz].state == 2) {
                 LZ.n_dangling++;
             }
         }
     }
+    (void)k;
     qemu_mutex_unlock(&lz_lock);
+}
+
+/* Per-zone segment directory: the owner slot of a descriptor is
+ * resolved inside the zone that owns it -- no device-wide table. */
+static lz_map *lz_dseg(FemuCtrl *n, uint32_t zid, int create)
+{
+    LZZone *z;
+    if (zid >= (uint32_t)n->num_zones) {
+        return NULL;
+    }
+    lz_ensure_zone(n, (int)zid);
+    z = &LZ.zones[zid];
+    if (!z->dseg && create) {
+        z->dseg = g_malloc0(sizeof(lz_map));
+        lzmap_init((lz_map *)z->dseg);
+        LZ.n_dseg_allocs++;
+        LZ.dram_bytes += sizeof(lz_map) + sizeof(lz_map_ent) * (1 << 16);
+    }
+    return (lz_map *)z->dseg;
 }
 
 /* metadata NAND timing (plane clocks) */
@@ -732,7 +770,7 @@ void lz_init(FemuCtrl *n)
     LZ.zattr = g_malloc0(sizeof(uint32_t) * (LZ.zattr_n > 0 ? LZ.zattr_n : 1));
     if (LZ.enabled) {
         lzmap_init(&LZ_seen);
-        lzmap_init(&LZ_desc);
+
         if (LZ.mode == LZ_MODE_ORACLE || LZ.mode == LZ_MODE_GLOBALINDEX) {
             lzmap_init(&LZ_global);
         }
@@ -1203,7 +1241,12 @@ uint64_t lz_write_ftl(struct zns_ssd *zns, NvmeRequest *req)
         uint64_t own = lz_lba2lpn(LZ.n, req->slba);
         uint32_t oz = lz_lpn_zone(LZ.n, own);
         LZ.desc_total++;
-        lzmap_put(&LZ_desc, own, req->lz_src_lpn);
+        {
+            lz_map *d = lz_dseg(LZ.n, oz, 1);
+            if (d) {
+                lzmap_put(d, own, req->lz_src_lpn);
+            }
+        }
         lz_log_append(LZ_REC_DREF, oz, LZ.zones[oz].gen, own,
                       req->lz_src_lpn, req->lz_fp);
         lat = lz_md_append(zns, LZ_DREF_BYTES, req->stime);
@@ -1244,7 +1287,11 @@ int lz_read_resolve(struct zns_ssd *zns, uint64_t lpn, uint64_t *lat_ns)
         return -1;
     }
     qemu_mutex_lock(&lz_lock);
-    e = lzmap_find(&LZ_desc, lpn);
+    {
+        uint32_t zid = lz_lpn_zone(LZ.n, lpn);
+        lz_map *d = lz_dseg(LZ.n, zid, 0);
+        e = d ? lzmap_find(d, lpn) : NULL;
+    }
     if (!e) {
         qemu_mutex_unlock(&lz_lock);
         return -1;
@@ -1269,10 +1316,13 @@ int lz_read_resolve(struct zns_ssd *zns, uint64_t lpn, uint64_t *lat_ns)
 static void lz_release_outgoing(FemuCtrl *n, uint32_t zone_idx)
 {
     uint32_t i;
-    for (i = 0; i < LZ_desc.cap; i++) {
-        lz_map_ent *e = &LZ_desc.e[i];
-        if (e->val && lz_zone_of_lba(LZ.n, e->key * (4096 / LZ.n->zns->lbasz ?
-                4096 / LZ.n->zns->lbasz : 1)) == zone_idx) {
+    lz_map *d = lz_dseg(n, zone_idx, 0);
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < d->cap; i++) {
+        lz_map_ent *e = &d->e[i];
+        if (e->seq) {
             uint32_t src_zone = lz_zone_of_lba(LZ.n,
                 e->val * (4096 / LZ.n->zns->lbasz ? 4096 /
                           LZ.n->zns->lbasz : 1));
@@ -1283,12 +1333,65 @@ static void lz_release_outgoing(FemuCtrl *n, uint32_t zone_idx)
                 LZ.zones[src_zone].incoming_refs > 0) {
                 LZ.zones[src_zone].incoming_refs--;
             }
-            lzmap_del(&LZ_desc, e->key);
+            lzmap_del(d, e->key);
             lz_log_append(LZ_REC_UREF, zone_idx,
                           LZ.zones[zone_idx].gen, e->key, 0, 0);
             LZ.n_uref++;
         }
     }
+}
+
+/* Copy every page of `zid` that another zone references into a fresh
+ * holding zone, rewrite the referencing directory entries (and log a
+ * DREF per moved page), then drop the old zone's incoming count to 0.
+ * Returns the number of pages moved, or -1 if no holding zone exists.  */
+static int lz_migrate_zone(FemuCtrl *n, uint32_t zid)
+{
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
+    uint64_t lo = (uint64_t)zid * n->zone_size / spp;
+    uint64_t hi = lo + n->zone_size / spp;
+    uint32_t dst = (uint32_t)-1, z2, i;
+    int moved = 0;
+    uint8_t *mb = (uint8_t *)n->mbe->logical_space;
+
+    for (z2 = 0; z2 < (uint32_t)n->num_zones && dst == (uint32_t)-1; z2++) {
+        if (z2 != zid &&
+            zns_get_zone_state(&n->zone_array[z2]) == NVME_ZONE_STATE_EMPTY) {
+            dst = z2;
+        }
+    }
+    if (dst == (uint32_t)-1) {
+        return -1;
+    }
+    for (z2 = 0; z2 < (uint32_t)n->num_zones; z2++) {
+        lz_map *d = lz_dseg(n, z2, 0);
+        if (!d) {
+            continue;
+        }
+        for (i = 0; i < d->cap; i++) {
+            lz_map_ent *e = &d->e[i];
+            uint64_t nlba;
+            if (!e->seq || e->val < lo || e->val >= hi) {
+                continue;
+            }
+            nlba = zns_zone_append_internal(n, dst, mb + e->val * 4096);
+            if (nlba == ~0ULL) {
+                return moved ? moved : -1;
+            }
+            e->val = nlba / spp;          /* one-hop directory rewrite */
+            lz_log_append(LZ_REC_DREF, z2, LZ.zones[z2].gen, e->key,
+                          e->val, 0);
+            if (LZ.zones[zid].incoming_refs > 0) {
+                LZ.zones[zid].incoming_refs--;
+            }
+            if (z2 != dst) {
+                LZ.zones[dst].incoming_refs++;
+            }
+            moved++;
+        }
+    }
+    LZ.n_migrations++;
+    return moved;
 }
 
 int lz_reset_zone_begin(FemuCtrl *n, uint32_t zone_idx)
@@ -1303,6 +1406,15 @@ int lz_reset_zone_begin(FemuCtrl *n, uint32_t zone_idx)
         /* A3: already deferred -- do not re-count or re-scan */
         qemu_mutex_unlock(&lz_lock);
         return 1;
+    }
+    if (LZ.zones[zone_idx].incoming_refs > 0 &&
+        n->zns_params.lz_migrate) {
+        /* B5: targeted migration moves the still-referenced pages to a
+         * holding zone, so the reset no longer has to wait. */
+        if (lz_migrate_zone(n, zone_idx) > 0 &&
+            LZ.zones[zone_idx].incoming_refs == 0) {
+            lz_release_outgoing(n, zone_idx);
+        }
     }
     if (LZ.zones[zone_idx].incoming_refs > 0) {
         /* step 2: block new descriptors; step 4: release our outgoing
@@ -1344,7 +1456,9 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
     qemu_mutex_lock(&lz_lock);
     for (lba = slba; lba < slba + nlb; lba++) {
         uint64_t lpn = lz_lba2lpn(n, lba);
-        lz_map_ent *e = lzmap_find(&LZ_desc, lpn);
+        uint32_t oz = lz_lpn_zone(n, lpn);
+        lz_map *d = lz_dseg(n, oz, 0);
+        lz_map_ent *e = d ? lzmap_find(d, lpn) : NULL;
         LZ.n_discard_lbas++;
         if (e) {
             uint32_t src_zone = lz_zone_of_lba(LZ.n,
@@ -1356,7 +1470,7 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
                 LZ.zones[src_zone].incoming_refs > 0) {
                 LZ.zones[src_zone].incoming_refs--;
             }
-            lzmap_del(&LZ_desc, lpn);
+            lzmap_del(d, lpn);
             lz_log_append(LZ_REC_UREF, owner_zone,
                           LZ.zones[owner_zone].gen, lpn, 0, 0);
             LZ.n_uref++;
@@ -1547,6 +1661,8 @@ void lz_stats_blob(FemuCtrl *n, LZStatsBlob *blob)
     blob->n_recovered_desc = LZ.n_recovered_desc;
     blob->n_replay_skipped = LZ.n_replay_skipped;
     blob->n_dangling = LZ.n_dangling;
+    blob->n_migrations = LZ.n_migrations;
+    blob->n_dseg_allocs = LZ.n_dseg_allocs;
     qemu_mutex_unlock(&lz_lock);
 }
 

@@ -809,6 +809,63 @@ static int do_t9(void)
 
 
 
+
+/* ---------------- t14: targeted migration on reset (B5) ------------- */
+static int do_t14(void)
+{
+    uint8_t *pg = spdk_dma_zmalloc(LZD_PAGE, 4096, NULL);
+    uint64_t zp = zone_pages(g_ctx);
+    uint64_t seed = 0xC0FFEE, l_p, l_d, l;
+    uint32_t zid_a, gseed, tries;
+    int deferred = 0, rotated = 0, rc;
+    lzd_stats s0, s1;
+    lzd_zinfo zi;
+    lzd_zone_desc zd;
+
+    lzd_get_stats(g_ctx, &s0);
+    fill_page(seed, pg);
+    check(wr(g_ctx, pg, &l_p) == 0, "t14 seed");
+    zid_a = (uint32_t)(l_p / lzd_zone_size(g_ctx));
+    gseed = lzd_group_of(lzd_simhash(pg));
+    for (tries = 0; tries < (uint32_t)zp * 256 && !rotated; tries++) {
+        fill_page(0xC100000 + tries, pg);
+        if (lzd_group_of(lzd_simhash(pg)) != gseed) {
+            continue;
+        }
+        if (wr(g_ctx, pg, &l) != 0) {
+            break;
+        }
+        if ((uint32_t)(l / lzd_zone_size(g_ctx)) != zid_a) {
+            rotated = 1;
+        }
+    }
+    check(rotated, "t14 group rotated (wrote %u)", (unsigned)tries);
+    fill_page(seed, pg);
+    check(wr(g_ctx, pg, &l_d) == 0, "t14 dup");
+    check((uint32_t)(l_d / lzd_zone_size(g_ctx)) != zid_a,
+          "t14 descriptor lives in another zone");
+    rc = lzd_zone_query(g_ctx, zid_a, &zi);
+    check(rc == 0 && zi.incoming_refs >= 1, "source zone is referenced (%u)",
+          zi.incoming_refs);
+
+    /* with migration enabled the reset must complete, not defer */
+    rc = lzd_zone_reset(g_ctx, (uint64_t)zid_a * lzd_zone_size(g_ctx),
+                        &deferred);
+    check(rc == 0 && deferred == 0, "reset completes via migration (rc=%d d=%d)",
+          rc, deferred);
+    check(zone_report_one(g_ctx, zid_a, &zd) == 0 &&
+          (zd.zs >> 4) == 0x01, "migrated zone is EMPTY (state 0x%x)",
+          zd.zs >> 4);
+    check(verify_read(g_ctx, l_d, seed) == 0,
+          "descriptor still resolves to the moved page");
+
+    lzd_get_stats(g_ctx, &s1);
+    check(s1.n_migrations > s0.n_migrations, "migration counted (%" PRIu64 ")",
+          s1.n_migrations);
+    spdk_dma_free(pg);
+    return 0;
+}
+
 /* ---------------- t13: crash injection + recovery (B2) --------------- */
 #define T13_KINDS 5
 #define T13_REPS  4
@@ -929,7 +986,7 @@ static int do_t12(void)
 }
 
 /* ---------------- t11: vendor attributes + READ_ONLY reporting ------- */
-static int zone_report_one(struct lzd_ctx *c, uint32_t zid, lzd_zone_desc *out)
+int zone_report_one(struct lzd_ctx *c, uint32_t zid, lzd_zone_desc *out)
 {
     uint32_t n = lzd_num_zones(c);
     lzd_zone_desc *z = calloc(n, sizeof(*z));
@@ -1263,6 +1320,7 @@ int main(int argc, char **argv)
         else if (!strcmp(tok, "t11")) do_t11();
         else if (!strcmp(tok, "t12")) do_t12();
         else if (!strcmp(tok, "t13")) do_t13();
+        else if (!strcmp(tok, "t14")) do_t14();
         else if (!strcmp(tok, "bench")) do_bench(qd, npages);
         else { fprintf(stderr, "unknown test %s\n", tok); usage(); return 1; }
     }

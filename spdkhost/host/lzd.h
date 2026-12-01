@@ -80,6 +80,8 @@ typedef struct lzd_stats {
     uint64_t n_recovered_desc;
     uint64_t n_replay_skipped;
     uint64_t n_dangling;
+    uint64_t n_migrations;
+    uint64_t n_dseg_allocs;
 } lzd_stats;
 
 typedef struct lzd_zinfo {
