@@ -490,7 +490,8 @@ typedef struct LZCkpt {
 static uint8_t *lz_ckpt_buf;
 static size_t   lz_ckpt_len;
 
-static lz_map *lz_dseg(FemuCtrl *n, uint32_t zid, int create);
+typedef struct LZDir LZDir;
+static LZDir *lz_dir(FemuCtrl *n, uint32_t zid, int create);
 
 
 /* ------------------------------------------------------------------ */
@@ -617,6 +618,168 @@ static int lz_xor_may(LZZone *z, uint64_t key)
     return (b[s0] ^ b[s1] ^ b[s2]) == lz_xor_fp(key);
 }
 
+/* Per-zone directory: a status bitmap marks which logical slots are
+ * descriptor-backed, and the DREF for a slot is located by rank-based
+ * local translation -- rank = population count of descriptor bits below
+ * the slot, indexing the per-zone DREF segment.  No device-wide table. */
+typedef struct LZDir {
+    uint64_t *sbit;      /* slot bitmap: 1 = descriptor-backed slot    */
+    uint64_t *ldead;     /* rank bitmap: 1 = DREF invalidated (UREF)   */
+    uint32_t *dsrc;      /* source LPN by descriptor rank              */
+    uint32_t *dseq;      /* insertion sequence by rank                 */
+    uint32_t nwords;     /* words in sbit                              */
+    uint32_t rcap;       /* rank capacity (bits in ldead, entries)     */
+    uint32_t ndesc;
+} LZDir;
+
+static inline uint32_t lz_popcnt64(uint64_t x)
+{
+    return (uint32_t)__builtin_popcountll(x);
+}
+
+static inline uint32_t lz_slot_of(FemuCtrl *n, uint32_t zid, uint64_t lpn)
+{
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
+    return (uint32_t)(lpn - (uint64_t)zid * (n->zone_size / spp));
+}
+
+static LZDir *lz_dir(FemuCtrl *n, uint32_t zid, int create)
+{
+    LZZone *z;
+    if (zid >= (uint32_t)n->num_zones) {
+        return NULL;
+    }
+    lz_ensure_zone(n, (int)zid);
+    z = &LZ.zones[zid];
+    if (!z->dir && create) {
+        z->dir = g_malloc0(sizeof(LZDir));
+        LZ.n_dseg_allocs++;
+        LZ.dram_bytes += sizeof(LZDir);
+    }
+    return (LZDir *)z->dir;
+}
+
+/* rank = number of descriptor bits strictly below `slot` */
+static uint32_t lz_rank(LZDir *d, uint32_t slot)
+{
+    uint32_t w = slot >> 6, i, r = 0;
+    if (w > d->nwords) {
+        w = d->nwords;
+    }
+    for (i = 0; i < w; i++) {
+        r += lz_popcnt64(d->sbit[i]);
+    }
+    if ((slot >> 6) >= d->nwords) {
+        return r;
+    }
+    if (slot & 63) {
+        r += lz_popcnt64(d->sbit[w] & ((1ULL << (slot & 63)) - 1));
+    }
+    return r;
+}
+
+static void lz_dir_reserve(LZDir *d, uint32_t slot, uint32_t rank)
+{
+    uint32_t need_w = (slot >> 6) + 1;
+    if (need_w > d->nwords) {
+        uint32_t nw = d->nwords ? d->nwords : 16;
+        while (nw < need_w) {
+            nw *= 2;
+        }
+        d->sbit = g_realloc(d->sbit, sizeof(uint64_t) * nw);
+        memset(d->sbit + d->nwords, 0, sizeof(uint64_t) * (nw - d->nwords));
+        d->nwords = nw;
+    }
+    if (rank + 1 > d->rcap) {
+        uint32_t nc = d->rcap ? d->rcap : 128;
+        while (nc < rank + 1) {
+            nc *= 2;
+        }
+        d->ldead = g_realloc(d->ldead, sizeof(uint64_t) * ((nc + 63) / 64));
+        memset(d->ldead + (d->rcap ? (d->rcap + 63) / 64 : 0), 0,
+               sizeof(uint64_t) * ((nc + 63) / 64 -
+                                   (d->rcap ? (d->rcap + 63) / 64 : 0)));
+        d->dsrc = g_realloc(d->dsrc, sizeof(uint32_t) * nc);
+        d->dseq = g_realloc(d->dseq, sizeof(uint32_t) * nc);
+        d->rcap = nc;
+    }
+}
+
+static void lz_dir_add(LZDir *d, FemuCtrl *n, uint32_t zid, uint64_t lpn,
+                       uint64_t src, uint32_t seq)
+{
+    uint32_t slot = lz_slot_of(n, zid, lpn);
+    uint32_t rank;
+    if ((slot >> 6) < d->nwords &&
+        ((d->sbit[slot >> 6] >> (slot & 63)) & 1ULL)) {
+        return;                       /* slot already descriptor-backed */
+    }
+    lz_dir_reserve(d, slot, 0);   /* grow the slot bitmap first */
+    rank = lz_rank(d, slot);
+    lz_dir_reserve(d, slot, rank);
+    d->sbit[slot >> 6] |= 1ULL << (slot & 63);
+    d->dsrc[rank] = (uint32_t)src;
+    d->dseq[rank] = seq;
+    d->ldead[rank >> 6] &= ~(1ULL << (rank & 63));
+    d->ndesc++;
+}
+
+static int lz_dir_get(LZDir *d, FemuCtrl *n, uint32_t zid, uint64_t lpn,
+                      uint64_t *src, uint32_t *seq)
+{
+    uint32_t slot = lz_slot_of(n, zid, lpn);
+    uint32_t rank;
+    if (!d || (slot >> 6) >= d->nwords) {
+        return 0;
+    }
+    if (!((d->sbit[slot >> 6] >> (slot & 63)) & 1ULL)) {
+        return 0;
+    }
+    rank = lz_rank(d, slot);
+    if (rank >= d->ndesc) {
+        return 0;
+    }
+    if ((d->ldead[rank >> 6] >> (rank & 63)) & 1ULL) {
+        return 0;                     /* invalidated by a UREF          */
+    }
+    *src = d->dsrc[rank];
+    if (seq) {
+        *seq = d->dseq[rank];
+    }
+    return 1;
+}
+
+static void lz_dir_kill(LZDir *d, FemuCtrl *n, uint32_t zid, uint64_t lpn)
+{
+    uint32_t slot = lz_slot_of(n, zid, lpn);
+    uint32_t rank;
+    if (!d || (slot >> 6) >= d->nwords) {
+        return;
+    }
+    if (!((d->sbit[slot >> 6] >> (slot & 63)) & 1ULL)) {
+        return;
+    }
+    rank = lz_rank(d, slot);
+    if (rank < d->ndesc) {
+        d->ldead[rank >> 6] |= 1ULL << (rank & 63);
+    }
+}
+
+static void lz_dir_clear(LZDir *d)
+{
+    uint32_t i;
+    if (!d) {
+        return;
+    }
+    for (i = 0; i < d->nwords; i++) {
+        d->sbit[i] = 0;
+    }
+    for (i = 0; i < (d->rcap + 63) / 64; i++) {
+        d->ldead[i] = 0;
+    }
+    d->ndesc = 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* spdkhost (B2): crash injection and recovery.
  *
@@ -695,26 +858,26 @@ static void lz_replay_locked(FemuCtrl *n, uint64_t from, int count_stale)
             lz_bloom_add(z, r->fp);
             break;
         case LZ_REC_DREF: {
-            lz_map *d = lz_dseg(n, lz_lpn_zone(n, r->owner), 1);
+            uint32_t oz = lz_lpn_zone(n, r->owner);
+            LZDir *d = lz_dir(n, oz, 1);
             if (d) {
-                lzmap_put(d, r->owner, r->src);
+                lz_dir_add(d, n, oz, r->owner, r->src,
+                           (uint32_t)LZ.desc_total + 1);
             }
             LZ.n_recovered_desc++;
             break;
         }
         case LZ_REC_UREF: {
-            lz_map *d = lz_dseg(n, lz_lpn_zone(n, r->owner), 0);
+            uint32_t oz = lz_lpn_zone(n, r->owner);
+            LZDir *d = lz_dir(n, oz, 0);
             if (d) {
-                lzmap_del(d, r->owner);
+                lz_dir_kill(d, n, oz, r->owner);
             }
             break;
         }
         case LZ_REC_INTENT: {
-            lz_map *d = lz_dseg(n, r->zid, 0);
-            if (d) {
-                memset(d->e, 0, sizeof(lz_map_ent) * d->cap);
-                d->used = 0;
-            }
+            LZDir *d = lz_dir(n, r->zid, 0);
+            lz_dir_clear(d);
             z->gen++;
             break;
         }
@@ -740,11 +903,7 @@ void lz_crash_recover(FemuCtrl *n)
     for (zi = 0; zi < LZ.n_zones; zi++) {
         LZZone *z = &LZ.zones[zi];
         z->used = 0;
-        if (z->dseg) {
-            lz_map *d = (lz_map *)z->dseg;
-            memset(d->e, 0, sizeof(lz_map_ent) * d->cap);
-            d->used = 0;
-        }
+        lz_dir_clear((LZDir *)z->dir);
         if (z->tab) {
             memset(z->tab, 0, sizeof(lz_ent) * z->cap);
         }
@@ -780,43 +939,35 @@ void lz_crash_recover(FemuCtrl *n)
     /* (4) invariant: no descriptor may resolve into a dead zone */
     LZ.n_dangling = 0;
     for (zi = 0; zi < LZ.n_zones; zi++) {
-        lz_map *d = (lz_map *)LZ.zones[zi].dseg;
+        LZDir *d = (LZDir *)LZ.zones[zi].dir;
+        uint32_t w;
+        uint64_t base;
+        uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
         if (!d) {
             continue;
         }
-        for (k = 0; k < d->cap; k++) {
-            lz_map_ent *e = &d->e[k];
-            uint32_t sz;
-            if (!e->seq) {
-                continue;
-            }
-            sz = lz_lpn_zone(n, e->val);
-            if (sz >= (uint32_t)LZ.n_zones || LZ.zones[sz].state == 2) {
-                LZ.n_dangling++;
+        base = (uint64_t)zi * (n->zone_size / spp);
+        for (w = 0; w < d->nwords; w++) {
+            uint64_t word = d->sbit[w];
+            while (word) {
+                uint32_t bit = (uint32_t)__builtin_ctzll(word);
+                uint32_t slot = w * 64 + bit;
+                uint64_t src = 0;
+                uint32_t sz;
+                word &= word - 1;
+                if (!lz_dir_get(d, n, zi, base + slot, &src, NULL)) {
+                    continue;
+                }
+                sz = lz_lpn_zone(n, src);
+                if (sz >= (uint32_t)LZ.n_zones ||
+                    LZ.zones[sz].state == 2) {
+                    LZ.n_dangling++;
+                }
             }
         }
     }
     (void)k;
     qemu_mutex_unlock(&lz_lock);
-}
-
-/* Per-zone segment directory: the owner slot of a descriptor is
- * resolved inside the zone that owns it -- no device-wide table. */
-static lz_map *lz_dseg(FemuCtrl *n, uint32_t zid, int create)
-{
-    LZZone *z;
-    if (zid >= (uint32_t)n->num_zones) {
-        return NULL;
-    }
-    lz_ensure_zone(n, (int)zid);
-    z = &LZ.zones[zid];
-    if (!z->dseg && create) {
-        z->dseg = g_malloc0(sizeof(lz_map));
-        lzmap_init((lz_map *)z->dseg);
-        LZ.n_dseg_allocs++;
-        LZ.dram_bytes += sizeof(lz_map) + sizeof(lz_map_ent) * (1 << 16);
-    }
-    return (lz_map *)z->dseg;
 }
 
 /* metadata NAND timing (plane clocks) */
@@ -1396,9 +1547,10 @@ uint64_t lz_write_ftl(struct zns_ssd *zns, NvmeRequest *req)
         uint32_t oz = lz_lpn_zone(LZ.n, own);
         LZ.desc_total++;
         {
-            lz_map *d = lz_dseg(LZ.n, oz, 1);
+            LZDir *d = lz_dir(LZ.n, oz, 1);
             if (d) {
-                lzmap_put(d, own, req->lz_src_lpn);
+                lz_dir_add(d, LZ.n, oz, own, req->lz_src_lpn,
+                           (uint32_t)LZ.desc_total);
             }
         }
         lz_log_append(LZ_REC_DREF, oz, LZ.zones[oz].gen, own,
@@ -1443,23 +1595,24 @@ int lz_read_resolve(struct zns_ssd *zns, uint64_t lpn, uint64_t *lat_ns)
     qemu_mutex_lock(&lz_lock);
     {
         uint32_t zid = lz_lpn_zone(LZ.n, lpn);
-        lz_map *d = lz_dseg(LZ.n, zid, 0);
-        e = d ? lzmap_find(d, lpn) : NULL;
-    }
-    if (!e) {
+        LZDir *d = lz_dir(LZ.n, zid, 0);
+        uint64_t src = 0;
+        uint32_t seq = 0;
+        if (!lz_dir_get(d, LZ.n, zid, lpn, &src, &seq)) {
+            qemu_mutex_unlock(&lz_lock);
+            return -1;
+        }
+        LZ.desc_read_extra++;
+        if (LZ.desc_total - seq < 512) {
+            LZ.desc_read_cached++;
+        } else {
+            LZ.md_read_pages += 1;
+            *lat_ns += lz_md_pages_io(zns, 1, 1, 0);
+        }
+        LZ.compute_ns += LZ_T_STATUS_NS + LZ_T_DPARSE_NS;
         qemu_mutex_unlock(&lz_lock);
-        return -1;
+        return (int)src;
     }
-    LZ.desc_read_extra++;
-    if (LZ.desc_total - e->seq < 512) {
-        LZ.desc_read_cached++;
-    } else {
-        LZ.md_read_pages += 1;
-        *lat_ns += lz_md_pages_io(zns, 1, 1, 0);
-    }
-    LZ.compute_ns += LZ_T_STATUS_NS + LZ_T_DPARSE_NS;
-    qemu_mutex_unlock(&lz_lock);
-    return (int)e->val;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1469,29 +1622,38 @@ int lz_read_resolve(struct zns_ssd *zns, uint64_t lpn, uint64_t *lat_ns)
  * UREF half of the reset protocol); also used by lz_on_discard. */
 static void lz_release_outgoing(FemuCtrl *n, uint32_t zone_idx)
 {
-    uint32_t i;
-    lz_map *d = lz_dseg(n, zone_idx, 0);
+    uint32_t w, b;
+    LZDir *d = lz_dir(n, zone_idx, 0);
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
+    uint64_t base = (uint64_t)zone_idx * (n->zone_size / spp);
     if (!d) {
         return;
     }
-    for (i = 0; i < d->cap; i++) {
-        lz_map_ent *e = &d->e[i];
-        if (e->seq) {
-            uint32_t src_zone = lz_zone_of_lba(LZ.n,
-                e->val * (4096 / LZ.n->zns->lbasz ? 4096 /
-                          LZ.n->zns->lbasz : 1));
-            lz_ensure_zone(n, src_zone);
-            /* A1: incoming_refs was incremented only for CROSS-zone
-             * descriptors, so only those may decrement it. */
-            if (src_zone != zone_idx &&
-                LZ.zones[src_zone].incoming_refs > 0) {
-                LZ.zones[src_zone].incoming_refs--;
+    for (w = 0; w < d->nwords; w++) {
+        uint64_t word = d->sbit[w];
+        while (word) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(word);
+            uint32_t slot = w * 64 + bit;
+            uint64_t lpn = base + slot;
+            uint64_t src = 0;
+            word &= word - 1;
+            if (!lz_dir_get(d, n, zone_idx, lpn, &src, NULL)) {
+                continue;
             }
-            lzmap_del(d, e->key);
+            {
+                uint32_t src_zone = lz_zone_of_lba(LZ.n, src * spp);
+                lz_ensure_zone(n, src_zone);
+                if (src_zone != zone_idx &&
+                    LZ.zones[src_zone].incoming_refs > 0) {
+                    LZ.zones[src_zone].incoming_refs--;
+                }
+            }
+            lz_dir_kill(d, n, zone_idx, lpn);
             lz_log_append(LZ_REC_UREF, zone_idx,
-                          LZ.zones[zone_idx].gen, e->key, 0, 0);
+                          LZ.zones[zone_idx].gen, lpn, 0, 0);
             LZ.n_uref++;
         }
+        (void)b;
     }
 }
 
@@ -1518,30 +1680,42 @@ static int lz_migrate_zone(FemuCtrl *n, uint32_t zid)
         return -1;
     }
     for (z2 = 0; z2 < (uint32_t)n->num_zones; z2++) {
-        lz_map *d = lz_dseg(n, z2, 0);
+        LZDir *d = lz_dir(n, z2, 0);
+        uint32_t w;
+        uint64_t base2;
         if (!d) {
             continue;
         }
-        for (i = 0; i < d->cap; i++) {
-            lz_map_ent *e = &d->e[i];
-            uint64_t nlba;
-            if (!e->seq || e->val < lo || e->val >= hi) {
-                continue;
+        base2 = (uint64_t)z2 * (n->zone_size / spp);
+        for (w = 0; w < d->nwords; w++) {
+            uint64_t word = d->sbit[w];
+            while (word) {
+                uint32_t bit = (uint32_t)__builtin_ctzll(word);
+                uint32_t slot = w * 64 + bit;
+                uint64_t lpn = base2 + slot;
+                uint64_t src = 0, nlba;
+                word &= word - 1;
+                if (!lz_dir_get(d, n, z2, lpn, &src, NULL)) {
+                    continue;
+                }
+                if (src < lo || src >= hi) {
+                    continue;
+                }
+                nlba = zns_zone_append_internal(n, dst, mb + src * 4096);
+                if (nlba == ~0ULL) {
+                    return moved ? moved : -1;
+                }
+                d->dsrc[lz_rank(d, slot)] = (uint32_t)(nlba / spp);
+                lz_log_append(LZ_REC_DREF, z2, LZ.zones[z2].gen, lpn,
+                              nlba / spp, 0);
+                if (LZ.zones[zid].incoming_refs > 0) {
+                    LZ.zones[zid].incoming_refs--;
+                }
+                if (z2 != dst) {
+                    LZ.zones[dst].incoming_refs++;
+                }
+                moved++;
             }
-            nlba = zns_zone_append_internal(n, dst, mb + e->val * 4096);
-            if (nlba == ~0ULL) {
-                return moved ? moved : -1;
-            }
-            e->val = nlba / spp;          /* one-hop directory rewrite */
-            lz_log_append(LZ_REC_DREF, z2, LZ.zones[z2].gen, e->key,
-                          e->val, 0);
-            if (LZ.zones[zid].incoming_refs > 0) {
-                LZ.zones[zid].incoming_refs--;
-            }
-            if (z2 != dst) {
-                LZ.zones[dst].incoming_refs++;
-            }
-            moved++;
         }
     }
     LZ.n_migrations++;
@@ -1604,6 +1778,7 @@ int lz_zone_is_pending(FemuCtrl *n, uint32_t zone_idx)
 void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
 {
     uint64_t lba;
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
     if (!lz_inited || !LZ.enabled) {
         return;
     }
@@ -1611,20 +1786,18 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
     for (lba = slba; lba < slba + nlb; lba++) {
         uint64_t lpn = lz_lba2lpn(n, lba);
         uint32_t oz = lz_lpn_zone(n, lpn);
-        lz_map *d = lz_dseg(n, oz, 0);
-        lz_map_ent *e = d ? lzmap_find(d, lpn) : NULL;
+        LZDir *d = lz_dir(n, oz, 0);
+        uint64_t src = 0;
         LZ.n_discard_lbas++;
-        if (e) {
-            uint32_t src_zone = lz_zone_of_lba(LZ.n,
-                e->val * (4096 / LZ.n->zns->lbasz ? 4096 /
-                          LZ.n->zns->lbasz : 1));
+        if (d && lz_dir_get(d, n, oz, lpn, &src, NULL)) {
+            uint32_t src_zone = lz_zone_of_lba(LZ.n, src * spp);
             uint32_t owner_zone = lz_zone_of_lba(n, lba);
             lz_ensure_zone(n, src_zone);
             if (owner_zone != src_zone &&
                 LZ.zones[src_zone].incoming_refs > 0) {
                 LZ.zones[src_zone].incoming_refs--;
             }
-            lzmap_del(d, lpn);
+            lz_dir_kill(d, n, oz, lpn);
             lz_log_append(LZ_REC_UREF, owner_zone,
                           LZ.zones[owner_zone].gen, lpn, 0, 0);
             LZ.n_uref++;

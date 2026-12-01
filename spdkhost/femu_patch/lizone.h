@@ -182,7 +182,7 @@ typedef struct LZZone {
     void     *xorf;           /* xor filter bytes over the sealed keys    */
     uint32_t xorf_m;          /* filter slots (3 equal blocks)            */
     uint32_t xorf_seed;
-    void     *dseg;           /* per-zone segment directory (lz_map *)    */
+    void     *dir;            /* per-zone directory: bitmap + ranks       */
 } LZZone;
 
 typedef struct LZCtrl {

@@ -25,13 +25,14 @@ PAGE = 4096
 
 
 class LifeZone(LZZone):
-    __slots__ = ("slot_is_desc", "slot_fp", "slot_dead", "live_slots",
-                 "dead_data", "pending_dead")
+    __slots__ = ("slot_is_desc", "slot_fp", "slot_l", "slot_dead",
+                 "live_slots", "dead_data", "pending_dead")
 
     def __init__(self, zid: int, gen: int = 0):
         super().__init__(zid, gen)
         self.slot_is_desc = array("B")   # per logical slot
         self.slot_fp = array("q")        # data: own fp; descriptor: source fp
+        self.slot_l = array("I")         # route digest of that content
         self.slot_dead = array("B")
         self.live_slots = 0
         self.dead_data = 0               # dead data pages (refcount == 0)
@@ -54,7 +55,8 @@ class LifecycleSim(LiZoneDedup):
         self.migrate = migrate          # opt 3: targeted pinned-zone migration
         self.max_active = max_active
         self.refcount: Dict[int, int] = {}      # fp -> live descriptors
-        self._fp_zone: Dict[int, int] = {}      # fp -> zone holding the page
+        # NOTE: the routed design keeps no device-wide fp -> zone table;
+        # a source is located through its C1 candidate chain (_locate).
         self.alive_zones = 0
         self._gc_cooldown = 0
         self.gc_victim_log: List[Tuple[float, int, int, float, float]] = []
@@ -92,13 +94,24 @@ class LifecycleSim(LiZoneDedup):
         return z
 
     # ------------------------------------------------------------------
+    def _locate(self, fp: int, L: int):
+        """Design-faithful source lookup: hash the content's route digest to
+        its candidate zones and probe those zones' key sets (bounded by r
+        and the lineage), instead of consulting a global table."""
+        g = self._group_of(L, fp)
+        for zid in self._candidates(g):
+            z = self.zones.get(zid)
+            if z is not None and z.state != DEAD and fp in z.fps:
+                return z
+        return None
+
     def write(self, fp: int, L: int):
         out = super().write(fp, L)
-        self._record_slot(out, fp)
+        self._record_slot(out, fp, L)
         self._post_write(out)
         return out
 
-    def _record_slot(self, out, fp: int):
+    def _record_slot(self, out, fp: int, L: int = 0):
         """Record the logical slot the decision consumed (shared by the
         routed design and any alternate dedup policy)."""
         z: LifeZone = self.zones[self._last_dst]
@@ -115,7 +128,7 @@ class LifecycleSim(LiZoneDedup):
             else:
                 z.slot_fp.append(fp)
                 z.slot_is_desc.append(0)
-                self._fp_zone[fp] = z.zid
+            z.slot_l.append(L)
             z.slot_dead.append(0)
             z.live_slots += 1
 
@@ -180,25 +193,24 @@ class LifecycleSim(LiZoneDedup):
         z.live_slots -= 1
         self.n_discards += 1
         fp = z.slot_fp[i]
+        src = self._locate(fp, z.slot_l[i]) if z.slot_is_desc[i] else None
         if z.slot_is_desc[i]:
             c = self.refcount.get(fp, 0) - 1
             if c <= 0:
                 self.refcount.pop(fp, None)
                 # a data page whose slot is already dead may now be dead
-                szid = self._fp_zone.get(fp)
-                if szid is not None:
-                    sz = self.zones.get(szid)
-                    if sz is not None and fp in sz.pending_dead:
+                sz = src
+                if sz is not None:
+                    if fp in sz.pending_dead:
                         sz.pending_dead.discard(fp)
                         sz.dead_data += 1
             else:
                 self.refcount[fp] = c
             z.alive_descs = max(0, z.alive_descs - 1)
             self.uref_emitted += 1
-            szid = self._fp_zone.get(fp)
-            if szid is not None and szid != z.zid:
-                sz = self.zones.get(szid)
-                if sz is not None and sz.incoming_refs > 0:
+            sz = src
+            if sz is not None and sz.zid != z.zid:
+                if sz.incoming_refs > 0:
                     sz.incoming_refs -= 1
                     self._maybe_finish_pending(sz)
         else:
@@ -343,7 +355,6 @@ class LifecycleSim(LiZoneDedup):
             for fp in mig_fps:
                 newz.fps.add(fp)
                 newz.bloom_n += 1
-                self._fp_zone[fp] = newz.zid
             newz.data_pages = len(mig_fps)
             newz.slots = len(mig_fps)
             newz.slot_fp.extend(mig_fps)
@@ -390,9 +401,9 @@ class GlobalIndexLife(LifecycleSim):
         super().__init__(dev=dev, r=2, n_zones_device=n_zones_device,
                          gc_watermark_hi=gc_watermark_hi, migrate=True,
                          max_active=16)
-        # the fp -> source-zone truth is self._fp_zone (the base class
-        # maintains it across GC migration); gidx_set only sizes the flash
-        # index and the DRAM cache
+        # This arm *is* a device-wide index: it keeps its own fp -> zone
+        # map (the routed arm deliberately has none).
+        self.gindex: Dict[int, int] = {}
         self.gidx_set: set = set()
         self.gcache: "OrderedDict[int, int]" = OrderedDict()
         self.cache_cap = dram_cache_bytes     # 0 = uncapped reference arm
@@ -421,7 +432,7 @@ class GlobalIndexLife(LifecycleSim):
                 while len(self.gcache) * dev.index_entry_bytes                         > self.cache_cap:
                     self.gcache.popitem(last=False)
 
-        src_zid = self._fp_zone.get(fp)
+        src_zid = self.gindex.get(fp)
         src = None
         if src_zid is not None:
             cand = self.zones.get(src_zid)
@@ -468,7 +479,7 @@ class GlobalIndexLife(LifecycleSim):
             dst.bloom_n += 1
             dst.data_pages += 1
             self.data_pages += 1
-            self._fp_zone[fp] = dst.zid
+            self.gindex[fp] = dst.zid
             self.gidx_set.add(fp)
             self._last_src = dst.zid
             out.data_pages = 1
@@ -489,6 +500,13 @@ class GlobalIndexLife(LifecycleSim):
         self._post_write(out)
         return out
 
+    # ---- keep the device-wide index consistent with erased zones --------
+    def _erase(self, z: LZZone):
+        for fp in list(z.fps):
+            if self.gindex.get(fp) == z.zid:
+                self.gindex.pop(fp, None)
+        super()._erase(z)
+
     # ---- page-FTL remap semantics on reset -------------------------------
     def _migrate_fps(self, z: LifeZone, fps):
         """Page-level remap: referenced pages of a resetting zone move to
@@ -505,7 +523,7 @@ class GlobalIndexLife(LifecycleSim):
             newz.slot_fp.append(fp)
             newz.slot_is_desc.append(0)
             newz.slot_dead.append(1)     # live data, no host-visible slot
-            self._fp_zone[fp] = newz.zid
+            self.gindex[fp] = newz.zid
         newz.slots = len(fps)
         newz.live_slots = 0
         newz.state = SEALED              # holding area, not a primary
