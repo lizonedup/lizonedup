@@ -168,6 +168,28 @@ recovery at ~30 ms while amortizing the checkpoint to 2 ns per write.
 Post-restore correctness is verified (duplicate write + byte-exact
 read-back at every phase; T10 13/13).
 
+## Device capabilities added for the response (commands + tests)
+
+| Opcode | Purpose | Test |
+|---|---|---|
+| 0xB0 | dup_append; with `lz_ret_existing=1` a hit returns the **source LBA** (no slot, no program, no descriptor) | t1, t12 |
+| 0xB1 | stats blob (incl. `n_fp_collision`, `n_crashes`, `n_recovered_desc`, `n_replay_skipped`, `n_dangling`, `n_migrations`, `n_xor_filters`) | t6p2, t13 |
+| 0xB2 | per-zone lifecycle query | t5, t11, t14 |
+| 0xB3 | checkpoint: type 0 route table, type 1 full (identity roots); automatic every 64 MB of metadata log | t10, t11 |
+| 0xB4 | per-zone attributes; HOST_OWNED zones are never used for dedup placement | t11 |
+| 0xB5 | inject a controller reset; the device rebuilds DRAM state from the flash checkpoint + log before replying | t13 |
+| knob `lz_migrate=1` | targeted migration of pinned pages on reset (per-zone directory rewrite + DREF log) | t14 |
+
+Device internals now match the paper's description: SHA-256 fingerprints
+with full-page byte confirmation on every hit, per-zone segment
+directories (no device-wide descriptor table), sorted identity shard +
+identity root at seal, xor filter for sealed zones, RESET_INTENT records,
+zone generation (stale-record rejection), 0.4% metadata tail per zone,
+and crash recovery by checkpoint reload + log replay.
+
+Test totals: default mode t1-t5/t9/t11/t13 + t7w = **191/191**;
+migration mode t1/t5/t11/t13/t14 = **9/9**; retention mode t12 = 7/7.
+
 ## Reproduce
 
 On a Linux host with KVM (see `run/` scripts; they assume `~/lzd` layout):
