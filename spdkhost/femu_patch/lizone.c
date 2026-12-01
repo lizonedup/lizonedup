@@ -472,6 +472,190 @@ static void lz_ensure_zone(FemuCtrl *n, int zid)
     }
 }
 
+typedef struct LZCkpt {
+    uint32_t magic;              /* LZ_CKPT_MAGIC                        */
+    uint32_t version;
+    uint64_t n_writes;
+    uint64_t md_write_bytes_at_save;
+    uint64_t md_read_pages_at_save;
+    int32_t  primary[LZ_MAX_GROUPS];
+    int32_t  lineage[LZ_MAX_GROUPS][LZ_LINEAGE_DEPTH];
+    int32_t  nlin[LZ_MAX_GROUPS];
+    uint32_t n_zones;
+    /* n_zones x {zid, state, incoming_refs} follow */
+} LZCkpt;
+
+static uint8_t *lz_ckpt_buf;
+static size_t   lz_ckpt_len;
+
+/* ------------------------------------------------------------------ */
+/* spdkhost (B2): crash injection and recovery.
+ *
+ * The metadata log and the checkpoint live on the "flash" side
+ * (lz_flog / lz_ckpt_buf): they survive a controller reset.  Every DRAM
+ * structure (descriptor table, per-zone indexes, route table) is dropped
+ * and rebuilt by loading the checkpoint and replaying the log from the
+ * checkpoint offset.                                                 */
+
+#define LZ_REC_INS     1u
+#define LZ_REC_DREF    2u
+#define LZ_REC_UREF    3u
+#define LZ_REC_INTENT  4u
+
+typedef struct LZRec {
+    uint32_t type;
+    uint32_t zid;
+    uint32_t gen;
+    uint32_t pad;
+    uint64_t owner;      /* owner LPN (the slot consuming the decision) */
+    uint64_t src;        /* source LPN for DREF                        */
+    uint64_t fp;
+} LZRec;
+
+static LZRec *lz_flog;
+static uint64_t lz_flog_n, lz_flog_cap, lz_flog_ckpt;
+
+static void lz_log_append(uint32_t type, uint32_t zid, uint32_t gen,
+                          uint64_t owner, uint64_t src, uint64_t fp)
+{
+    if (!lz_inited || !LZ.enabled) {
+        return;
+    }
+    if (lz_flog_n == lz_flog_cap) {
+        lz_flog_cap = lz_flog_cap ? lz_flog_cap * 2 : 65536;
+        lz_flog = g_realloc(lz_flog, sizeof(LZRec) * lz_flog_cap);
+    }
+    lz_flog[lz_flog_n].type = type;
+    lz_flog[lz_flog_n].zid = zid;
+    lz_flog[lz_flog_n].gen = gen;
+    lz_flog[lz_flog_n].owner = owner;
+    lz_flog[lz_flog_n].src = src;
+    lz_flog[lz_flog_n].fp = fp;
+    lz_flog_n++;
+}
+
+static uint32_t lz_lpn_zone(FemuCtrl *n, uint64_t lpn)
+{
+    uint32_t spp = 4096 / n->zns->lbasz ? 4096 / n->zns->lbasz : 1;
+    return lz_zone_of_lba(n, lpn * spp);
+}
+
+static void lz_replay_locked(FemuCtrl *n, uint64_t from, int count_stale)
+{
+    uint64_t i;
+    for (i = from; i < lz_flog_n; i++) {
+        LZRec *r = &lz_flog[i];
+        LZZone *z;
+        if (r->zid >= (uint32_t)LZ.n_zones) {
+            lz_ensure_zone(n, (int)r->zid);
+        }
+        z = &LZ.zones[r->zid];
+        if (count_stale && z->gen != r->gen) {
+            LZ.n_replay_skipped++;
+            continue;
+        }
+        switch (r->type) {
+        case LZ_REC_INS:
+            if (!z->tab) {
+                z->cap = 1024;
+                z->tab = g_malloc0(sizeof(lz_ent) * 1024);
+                LZ.dram_bytes += sizeof(lz_ent) * 1024;
+                lz_bloom_init(z, 8192);
+            }
+            lz_tab_insert(z, r->fp, r->owner);
+            lz_bloom_add(z, r->fp);
+            break;
+        case LZ_REC_DREF:
+            lzmap_put(&LZ_desc, r->owner, r->src);
+            LZ.n_recovered_desc++;
+            break;
+        case LZ_REC_UREF:
+            lzmap_del(&LZ_desc, r->owner);
+            break;
+        case LZ_REC_INTENT: {
+            uint64_t k;
+            for (k = 0; k < LZ_desc.cap; k++) {
+                lz_map_ent *e = &LZ_desc.e[k];
+                if (e->val && lz_lpn_zone(n, e->key) == r->zid) {
+                    lzmap_del(&LZ_desc, e->key);
+                }
+            }
+            z->gen++;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+void lz_crash_recover(FemuCtrl *n)
+{
+    int zi;
+    uint64_t k;
+    if (!lz_inited || !LZ.enabled) {
+        return;
+    }
+    qemu_mutex_lock(&lz_lock);
+    LZ.n_crashes++;
+    LZ.n_recovered_desc = 0;
+    LZ.n_replay_skipped = 0;
+
+    /* (1) drop every DRAM structure */
+    memset(LZ_desc.e, 0, sizeof(lz_map_ent) * LZ_desc.cap);
+    LZ_desc.used = 0;
+    for (zi = 0; zi < LZ.n_zones; zi++) {
+        LZZone *z = &LZ.zones[zi];
+        z->used = 0;
+        if (z->tab) {
+            memset(z->tab, 0, sizeof(lz_ent) * z->cap);
+        }
+        if (z->bloom) {
+            memset(z->bloom, 0, z->bloom_bits / 8);
+            z->bloom_keys = 0;
+        }
+        z->incoming_refs = 0;
+    }
+    memset(LZ.primary, 0xFF, sizeof(LZ.primary));
+
+    /* (2) load the checkpoint */
+    if (lz_ckpt_buf && lz_ckpt_len >= sizeof(LZCkpt)) {
+        LZCkpt *ck = (LZCkpt *)lz_ckpt_buf;
+        if (ck->magic == LZ_CKPT_MAGIC) {
+            uint8_t *tail = lz_ckpt_buf + sizeof(LZCkpt);
+            memcpy(LZ.primary, ck->primary, sizeof(LZ.primary));
+            memcpy(LZ.lineage, ck->lineage, sizeof(LZ.lineage));
+            memcpy(LZ.nlin, ck->nlin, sizeof(LZ.nlin));
+            for (zi = 0; (uint32_t)zi < ck->n_zones && zi < LZ.n_zones; zi++) {
+                uint32_t ent[3];
+                memcpy(ent, tail + (size_t)zi * 12, 12);
+                if ((int)ent[0] < LZ.n_zones) {
+                    LZ.zones[ent[0]].incoming_refs = ent[2];
+                }
+            }
+        }
+    }
+
+    /* (3) replay the log written since the checkpoint */
+    lz_replay_locked(n, lz_flog_ckpt, 1);
+
+    /* (4) invariant: no descriptor may resolve into a dead zone */
+    LZ.n_dangling = 0;
+    for (k = 0; k < LZ_desc.cap; k++) {
+        lz_map_ent *e = &LZ_desc.e[k];
+        if (!e->val) {
+            continue;
+        }
+        {
+            uint32_t sz = lz_lpn_zone(n, e->val);
+            if (sz >= (uint32_t)LZ.n_zones || LZ.zones[sz].state == 2) {
+                LZ.n_dangling++;
+            }
+        }
+    }
+    qemu_mutex_unlock(&lz_lock);
+}
+
 /* metadata NAND timing (plane clocks) */
 static uint64_t lz_md_pages_io(struct zns_ssd *zns, int pages, int is_read,
                                uint64_t stime)
@@ -1016,8 +1200,12 @@ uint64_t lz_write_ftl(struct zns_ssd *zns, NvmeRequest *req)
     }
     qemu_mutex_lock(&lz_lock);
     if (req->lz_hit) {
+        uint64_t own = lz_lba2lpn(LZ.n, req->slba);
+        uint32_t oz = lz_lpn_zone(LZ.n, own);
         LZ.desc_total++;
-        lzmap_put(&LZ_desc, lz_lba2lpn(LZ.n, req->slba), req->lz_src_lpn);
+        lzmap_put(&LZ_desc, own, req->lz_src_lpn);
+        lz_log_append(LZ_REC_DREF, oz, LZ.zones[oz].gen, own,
+                      req->lz_src_lpn, req->lz_fp);
         lat = lz_md_append(zns, LZ_DREF_BYTES, req->stime);
         LZ.compute_ns += LZ_T_DREF_NS;
         if (LZ.mode == LZ_MODE_SHARD) {
@@ -1027,7 +1215,11 @@ uint64_t lz_write_ftl(struct zns_ssd *zns, NvmeRequest *req)
         }
     } else {
         if (LZ.mode >= LZ_MODE_DATAPATH && LZ.mode != LZ_MODE_GLOBALINDEX) {
+            uint64_t own = lz_lba2lpn(LZ.n, req->slba);
+            uint32_t oz = lz_lpn_zone(LZ.n, own);
             lat = lz_md_append(zns, LZ_INS_BYTES, req->stime);
+            lz_log_append(LZ_REC_INS, oz, LZ.zones[oz].gen, own, 0,
+                          req->lz_fp);
         }
         if (LZ.mode == LZ_MODE_BALLOON || LZ.mode == LZ_MODE_COMBO) {
             LZ.data_bytes_programmed += (uint64_t)(4096.0f * req->lz_cr);
@@ -1092,6 +1284,8 @@ static void lz_release_outgoing(FemuCtrl *n, uint32_t zone_idx)
                 LZ.zones[src_zone].incoming_refs--;
             }
             lzmap_del(&LZ_desc, e->key);
+            lz_log_append(LZ_REC_UREF, zone_idx,
+                          LZ.zones[zone_idx].gen, e->key, 0, 0);
             LZ.n_uref++;
         }
     }
@@ -1118,6 +1312,8 @@ int lz_reset_zone_begin(FemuCtrl *n, uint32_t zone_idx)
          * generation) flushed to the metadata log before the zone is
          * blocked for writes. */
         LZ.md_write_bytes += 16;
+        lz_log_append(LZ_REC_INTENT, zone_idx, LZ.zones[zone_idx].gen,
+                      0, 0, 0);
         LZ.n_pending_resets++;
         LZ.n_pending_now++;
         LZ.zones[zone_idx].state = LZ_ZSTATE_PENDING;
@@ -1161,6 +1357,8 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
                 LZ.zones[src_zone].incoming_refs--;
             }
             lzmap_del(&LZ_desc, lpn);
+            lz_log_append(LZ_REC_UREF, owner_zone,
+                          LZ.zones[owner_zone].gen, lpn, 0, 0);
             LZ.n_uref++;
             LZ.n_discard_descs++;
             LZ.md_write_bytes += LZ_DREF_BYTES;  /* UREF record */
@@ -1248,6 +1446,7 @@ void lz_on_zone_reset(FemuCtrl *n, uint32_t zone_idx)
     lz_release_outgoing(n, zone_idx);   /* idempotent */
     LZ.zones[zone_idx].incoming_refs = 0;
     LZ.zones[zone_idx].state = 2;
+    LZ.zones[zone_idx].gen++;   /* stale records for the old gen die here */
     if (LZ.zones[zone_idx].bloom) {
         memset(LZ.zones[zone_idx].bloom, 0,
                LZ.zones[zone_idx].bloom_bits / 8);
@@ -1344,6 +1543,10 @@ void lz_stats_blob(FemuCtrl *n, LZStatsBlob *blob)
     blob->n_seals = LZ.n_seals;
     blob->incoming_peak = LZ.incoming_peak;
     blob->n_fp_collision = LZ.n_fp_collision;
+    blob->n_crashes = LZ.n_crashes;
+    blob->n_recovered_desc = LZ.n_recovered_desc;
+    blob->n_replay_skipped = LZ.n_replay_skipped;
+    blob->n_dangling = LZ.n_dangling;
     qemu_mutex_unlock(&lz_lock);
 }
 
@@ -1378,22 +1581,6 @@ int lz_zone_query(FemuCtrl *n, uint32_t zid, LZZoneInfo *info)
  * memory (survives guest-process crashes, i.e., the T6 regime); the
  * timing-model cost of the NAND write/read is reported separately in
  * model_ns so emulator wall-clock distortion does not pollute it.     */
-
-typedef struct LZCkpt {
-    uint32_t magic;              /* LZ_CKPT_MAGIC                        */
-    uint32_t version;
-    uint64_t n_writes;
-    uint64_t md_write_bytes_at_save;
-    uint64_t md_read_pages_at_save;
-    int32_t  primary[LZ_MAX_GROUPS];
-    int32_t  lineage[LZ_MAX_GROUPS][LZ_LINEAGE_DEPTH];
-    int32_t  nlin[LZ_MAX_GROUPS];
-    uint32_t n_zones;
-    /* n_zones x {zid, state, incoming_refs} follow */
-} LZCkpt;
-
-static uint8_t *lz_ckpt_buf;
-static size_t   lz_ckpt_len;
 
 int lz_checkpoint(FemuCtrl *n, int op, int type, LZCkptInfo *info)
 {
@@ -1437,6 +1624,7 @@ int lz_checkpoint(FemuCtrl *n, int op, int type, LZCkptInfo *info)
         }
         qemu_mutex_unlock(&lz_lock);
         lz_ckpt_len = len;
+        lz_flog_ckpt = lz_flog_n;   /* replay starts here after a crash */
         info->ckpt_bytes = (uint32_t)len;
     } else {
         if (!lz_ckpt_buf || lz_ckpt_len < sizeof(LZCkpt)) {
@@ -1476,6 +1664,7 @@ int lz_checkpoint(FemuCtrl *n, int op, int type, LZCkptInfo *info)
     info->ok = 1;
     return 0;
 }
+
 
 /* ------------------------------------------------------------------ */
 /* stats                                                               */

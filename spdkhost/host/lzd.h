@@ -32,6 +32,7 @@
 #define LZD_CMD_ZONE_QUERY   0xB2
 #define LZD_CMD_CHECKPOINT   0xB3
 #define LZD_CMD_ZONE_ATTR    0xB4
+#define LZD_CMD_CRASH        0xB5
 
 /* per-zone attributes (0xB4) */
 #define LZD_ZATTR_DEDUP      (1u << 0)
@@ -75,6 +76,10 @@ typedef struct lzd_stats {
     uint64_t n_seals;
     uint64_t incoming_peak;
     uint64_t n_fp_collision;
+    uint64_t n_crashes;
+    uint64_t n_recovered_desc;
+    uint64_t n_replay_skipped;
+    uint64_t n_dangling;
 } lzd_stats;
 
 typedef struct lzd_zinfo {
@@ -160,6 +165,8 @@ int lzd_checkpoint(struct lzd_ctx *c, int op, int type, lzd_ckptinfo *out);
 
 /* per-zone vendor attributes (dedup placement / host-owned) */
 int lzd_zone_set_attr(struct lzd_ctx *c, uint32_t zid, uint32_t attr);
+/* B2: inject a controller reset; the device recovers first */
+int lzd_crash_inject(struct lzd_ctx *c, lzd_stats *after);
 
 /* ---- content hashing (bit-exact mirrors of the device) ---- */
 uint64_t lzd_fingerprint(const void *page);

@@ -113,7 +113,7 @@
 +
  #endif
 --- a/hw/femu/zns/zns.c	2026-06-09 21:42:36.278122145 +0800
-+++ b/hw/femu/zns/zns.c	2026-12-01 12:19:33.295277753 +0800
++++ b/hw/femu/zns/zns.c	2026-12-01 12:41:21.889875528 +0800
 @@ -1,4 +1,5 @@
  #include "./zns.h"
 +#include "lizone.h"
@@ -271,7 +271,7 @@
      backend_rw(n->mbe, &req->qsg, &data_offset, req->is_write);
  
      if(req->is_write)
-@@ -1167,10 +1249,181 @@
+@@ -1167,10 +1249,186 @@
      }
  }
  
@@ -425,6 +425,11 @@
 +        return zns_stats_cmd(n, req);
 +    case LZ_CMD_ZONE_QUERY:
 +        return zns_zone_query_cmd(n, req);
++    case LZ_CMD_CRASH:
++        /* B2: inject a controller reset; the device rebuilds DRAM
++         * metadata from the flash checkpoint + log before replying. */
++        lz_crash_recover(n);
++        return zns_stats_cmd(n, req);
 +    case LZ_CMD_ZONE_ATTR: {
 +        /* B7/spdkhost: per-zone attributes (dedup-eligible / host-owned) */
 +        NvmeCmd *c = (NvmeCmd *)&req->cmd;
@@ -453,7 +458,7 @@
      case NVME_CMD_READ:
      case NVME_CMD_WRITE:
          return zns_nvme_rw(n, ns, cmd, req,false);
-@@ -1322,8 +1575,8 @@
+@@ -1322,8 +1580,8 @@
      n->zone_size_bs = zns->num_ch*zns->num_lun*zns->num_plane*zns->num_page*ZNS_PAGE_SIZE;
      n->zone_cap_bs = 0;
      n->cross_zone_read = false;
@@ -464,7 +469,7 @@
      n->zd_extension_size = 0;
  
      return 0;
-@@ -1361,6 +1614,12 @@
+@@ -1361,6 +1619,12 @@
      }
  
      zns_init_zone_identify(n, ns, 0);

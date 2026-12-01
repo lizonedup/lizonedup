@@ -808,6 +808,100 @@ static int do_t9(void)
 
 
 
+
+/* ---------------- t13: crash injection + recovery (B2) --------------- */
+#define T13_KINDS 5
+#define T13_REPS  4
+
+static int do_t13(void)
+{
+    uint8_t *pg = spdk_dma_zmalloc(LZD_PAGE, 4096, NULL);
+    lzd_stats st;
+    uint64_t seed_base = 0xE000000;
+    int kind, rep, inj = 0, dang = 0, rec = 0, skip = 0;
+
+    /* baseline checkpoint so the replay window is bounded */
+    {
+        lzd_ckptinfo ck;
+        check(lzd_checkpoint(g_ctx, 0, 0, &ck) == 0 && ck.ok == 1,
+              "t13 baseline checkpoint");
+    }
+
+    for (kind = 0; kind < T13_KINDS; kind++) {
+        for (rep = 0; rep < T13_REPS; rep++) {
+            uint64_t lba = 0, seed = seed_base + kind * 1000 + rep;
+            int i;
+
+            switch (kind) {
+            case 0:   /* inside an insertion burst */
+                for (i = 0; i < 64; i++) {
+                    fill_page(seed + i, pg);
+                    wr(g_ctx, pg, &lba);
+                }
+                break;
+            case 1:   /* right after a duplicate descriptor */
+                fill_page(seed, pg);
+                check(wr(g_ctx, pg, &lba) == 0, "t13 seed");
+                fill_page(seed, pg);
+                check(wr(g_ctx, pg, &lba) == 0, "t13 dup");
+                break;
+            case 2:   /* after a reset intent (pinned zone deferral) */
+                fill_page(seed, pg);
+                check(wr(g_ctx, pg, &lba) == 0, "t13 pin seed");
+                {
+                    uint64_t zs = (lba / lzd_zone_size(g_ctx)) *
+                                  lzd_zone_size(g_ctx);
+                    int deferred = 0;
+                    lzd_zone_reset(g_ctx, zs, &deferred);
+                }
+                break;
+            case 3:   /* after a discard (UREF) */
+                fill_page(seed, pg);
+                check(wr(g_ctx, pg, &lba) == 0, "t13 uref seed");
+                lzd_discard(g_ctx, lba, 8);
+                break;
+            default:  /* after a checkpoint plus fresh traffic */
+                {
+                    lzd_ckptinfo ck;
+                    lzd_checkpoint(g_ctx, 0, 0, &ck);
+                }
+                for (i = 0; i < 32; i++) {
+                    fill_page(seed + 500 + i, pg);
+                    wr(g_ctx, pg, &lba);
+                }
+                break;
+            }
+
+            check(lzd_crash_inject(g_ctx, &st) == 0, "t13 crash %d/%d",
+                  kind, rep);
+            inj++;
+            check(st.n_crashes == (uint64_t)inj,
+                  "crash counted (%" PRIu64 "/%d)", st.n_crashes, inj);
+            if (st.n_dangling != 0) {
+                dang++;
+            }
+            rec += (int)st.n_recovered_desc;
+            skip += (int)st.n_replay_skipped;
+
+            /* after recovery the device must still serve reads and
+             * accept new writes */
+            fill_page(seed + 900, pg);
+            check(wr(g_ctx, pg, &lba) == 0, "post-recovery write");
+            check(verify_read(g_ctx, lba, seed + 900) == 0,
+                  "post-recovery read-back");
+        }
+    }
+    check(inj == 20, "20 injected controller resets (got %d)", inj);
+    check(dang == 0, "zero dangling descriptors across injections (%d)",
+          dang);
+    check(rec > 0, "descriptors rebuilt by replay (%d)", rec);
+    printf("T13 injections=%d dangling=%d recovered_desc=%d stale_skipped=%d\n",
+           inj, dang, rec, skip);
+    fflush(stdout);
+    spdk_dma_free(pg);
+    return 0;
+}
+
 /* ---------------- t12: a hit returns the existing copy's LBA -------- */
 static int do_t12(void)
 {
@@ -1168,6 +1262,7 @@ int main(int argc, char **argv)
         else if (!strcmp(tok, "t10")) do_t10();
         else if (!strcmp(tok, "t11")) do_t11();
         else if (!strcmp(tok, "t12")) do_t12();
+        else if (!strcmp(tok, "t13")) do_t13();
         else if (!strcmp(tok, "bench")) do_bench(qd, npages);
         else { fprintf(stderr, "unknown test %s\n", tok); usage(); return 1; }
     }

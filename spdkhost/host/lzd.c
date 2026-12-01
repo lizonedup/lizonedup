@@ -774,3 +774,23 @@ int lzd_zone_set_attr(struct lzd_ctx *c, uint32_t zid, uint32_t attr)
     cmd.cdw11 = attr;
     return lzd_io_raw(c, &cmd, NULL, 0) < 0 ? -1 : 0;
 }
+
+int lzd_crash_inject(struct lzd_ctx *c, lzd_stats *after)
+{
+    struct spdk_nvme_cmd cmd;
+    uint8_t *buf = spdk_dma_zmalloc(sizeof(lzd_stats), 4096, NULL);
+    int rc;
+
+    if (!buf) {
+        return -ENOMEM;
+    }
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opc = LZD_CMD_CRASH;
+    cmd.nsid = 1;
+    rc = lzd_io_raw(c, &cmd, buf, sizeof(lzd_stats));
+    if (rc == 0 && after) {
+        memcpy(after, buf, sizeof(*after));
+    }
+    spdk_dma_free(buf);
+    return rc < 0 ? rc : 0;
+}

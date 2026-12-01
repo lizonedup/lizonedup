@@ -45,6 +45,7 @@ enum {
 #define LZ_CMD_ZONE_QUERY   0xB2    /* cdw10 = zid, dptr: LZZoneInfo         */
 #define LZ_CMD_CHECKPOINT   0xB3    /* cdw10: 0=save 1=restore; dptr: blob    */
 #define LZ_CMD_ZONE_ATTR    0xB4    /* cdw10=zid, cdw11=attr bits             */
+#define LZ_CMD_CRASH        0xB5    /* inject a controller reset + recover    */
 
 /* per-zone attributes (0xB4) */
 #define LZ_ZATTR_DEDUP      (1u << 0)   /* device may route dedup here    */
@@ -104,6 +105,10 @@ typedef struct LZStatsBlob {
     uint64_t n_seals;
     uint64_t incoming_peak;
     uint64_t n_fp_collision;    /* fingerprint hits rejected by byte check */
+    uint64_t n_crashes;         /* injected controller resets              */
+    uint64_t n_recovered_desc;  /* descriptors rebuilt by log replay       */
+    uint64_t n_replay_skipped;  /* stale-generation records rejected       */
+    uint64_t n_dangling;        /* descriptors whose source zone is gone   */
 } LZStatsBlob;
 
 /* checkpoint result blob (LZ_CMD_CHECKPOINT) */
@@ -171,6 +176,7 @@ typedef struct LZZone {
     uint64_t identity_root;   /* SHA-256 over the sorted shard            */
     uint32_t shard_entries;
     uint32_t md_tail_pages;   /* pages reserved at the zone tail for md   */
+    uint32_t gen;             /* generation: bumped on physical reset     */
 } LZZone;
 
 typedef struct LZCtrl {
@@ -252,6 +258,10 @@ typedef struct LZCtrl {
     /* spdkhost: checkpoint policy (64 MB of metadata log between saves) */
     uint64_t last_ckpt_md;
     uint64_t n_auto_ckpts;
+    uint64_t n_crashes;
+    uint64_t n_recovered_desc;
+    uint64_t n_replay_skipped;
+    uint64_t n_dangling;
 } LZCtrl;
 
 /* ---- API used by zns.c / zftl.c ---- */
@@ -279,6 +289,7 @@ void lz_on_zone_reset(FemuCtrl *n, uint32_t zone_idx);
 int  lz_pending_due(FemuCtrl *n);
 int  lz_ret_existing(FemuCtrl *n);
 void lz_cancel_hit(FemuCtrl *n, uint32_t owner_zone, uint64_t src_lpn);
+void lz_crash_recover(FemuCtrl *n);
 void lz_set_zone_attr(FemuCtrl *n, uint32_t zid, uint32_t attr);
 uint32_t lz_get_zone_attr(FemuCtrl *n, uint32_t zid);
 void lz_on_zone_seal(FemuCtrl *n, uint32_t zone_idx);
