@@ -69,6 +69,7 @@ typedef struct lzd_stats {
     uint64_t n_appends_rejected_pending;
     uint64_t n_seals;
     uint64_t incoming_peak;
+    uint64_t n_fp_collision;
 } lzd_stats;
 
 typedef struct lzd_zinfo {

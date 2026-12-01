@@ -97,6 +97,7 @@ typedef struct LZStatsBlob {
     uint64_t n_appends_rejected_pending; /* writes to pending zones blocked */
     uint64_t n_seals;
     uint64_t incoming_peak;
+    uint64_t n_fp_collision;    /* fingerprint hits rejected by byte check */
 } LZStatsBlob;
 
 /* checkpoint result blob (LZ_CMD_CHECKPOINT) */
@@ -230,6 +231,7 @@ typedef struct LZCtrl {
     uint64_t n_discard_lbas;
     uint64_t n_discard_descs;
     uint64_t n_appends_rejected_pending;
+    uint64_t n_fp_collision;
 } LZCtrl;
 
 /* ---- API used by zns.c / zftl.c ---- */
@@ -254,6 +256,7 @@ int  lz_read_resolve(struct zns_ssd *zns, uint64_t lpn, uint64_t *lat_ns);
 float lz_page_cr(FemuCtrl *n, NvmeRequest *req, uint32_t page_in_req);
     /* compression ratio of one 4 KiB page (balloon/combo)             */
 void lz_on_zone_reset(FemuCtrl *n, uint32_t zone_idx);
+int  lz_pending_due(FemuCtrl *n);
 void lz_on_zone_seal(FemuCtrl *n, uint32_t zone_idx);
 void lz_dump_stats(FemuCtrl *n);
 

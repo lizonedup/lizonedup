@@ -140,18 +140,114 @@ static uint64_t lz_mix64(uint64_t x)
     return x ^ (x >> 31);
 }
 
+/* ---- SHA-256 (FIPS 180-4): the device fingerprint is a truncation of
+ * the real hash over the full page, as the paper specifies. ------- */
+static const uint32_t lz_sha_k[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+    0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+    0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+    0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+    0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+    0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+    0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+    0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+    0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+};
+
+#define LZ_ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void lz_sha256_block(uint32_t st[8], const uint8_t *blk)
+{
+    uint32_t w[64], a, b, c, d, e, f, g, h, t1, t2;
+    int i;
+    for (i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (i = 16; i < 64; i++) {
+        uint32_t s0 = LZ_ROTR(w[i - 15], 7) ^ LZ_ROTR(w[i - 15], 18) ^
+                      (w[i - 15] >> 3);
+        uint32_t s1 = LZ_ROTR(w[i - 2], 17) ^ LZ_ROTR(w[i - 2], 19) ^
+                      (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = st[0]; b = st[1]; c = st[2]; d = st[3];
+    e = st[4]; f = st[5]; g = st[6]; h = st[7];
+    for (i = 0; i < 64; i++) {
+        uint32_t S1 = LZ_ROTR(e, 6) ^ LZ_ROTR(e, 11) ^ LZ_ROTR(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t S0 = LZ_ROTR(a, 2) ^ LZ_ROTR(a, 13) ^ LZ_ROTR(a, 22);
+        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+        t1 = h + S1 + ch + lz_sha_k[i] + w[i];
+        t2 = S0 + mj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static void lz_sha256(const uint8_t *msg, size_t len, uint8_t out[32])
+{
+    uint32_t st[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                       0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+    uint8_t tail[128];
+    size_t full = len & ~(size_t)63, rem = len - full, tlen;
+    size_t i;
+    for (i = 0; i < full; i += 64) {
+        lz_sha256_block(st, msg + i);
+    }
+    memset(tail, 0, sizeof(tail));
+    memcpy(tail, msg + full, rem);
+    tail[rem] = 0x80;
+    tlen = (rem + 1 + 8 <= 64) ? 64 : 128;
+    {
+        uint64_t bits = (uint64_t)len * 8;
+        int j;
+        for (j = 0; j < 8; j++) {
+            tail[tlen - 1 - j] = (uint8_t)(bits >> (8 * j));
+        }
+    }
+    lz_sha256_block(st, tail);
+    if (tlen == 128) {
+        lz_sha256_block(st, tail + 64);
+    }
+    for (i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(st[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(st[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(st[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)st[i];
+    }
+}
+
+/* Fingerprint = first 8 bytes of SHA-256 over the full 4 KiB page
+ * (truncation for the in-DRAM index key; hit confirmation compares the
+ * full page bytes, so the truncation cannot cause a false dedup). */
 static uint64_t lz_fingerprint(const uint8_t *pg)
 {
-    uint64_t h = 0x243F6A8885A308D3ULL;
-    int i;
-    for (i = 0; i < 4096 / 64; i++) {
-        uint64_t w;
-        memcpy(&w, pg + i * 64, 8);
-        h = lz_mix64(h ^ w);
-        memcpy(&w, pg + i * 64 + 56, 8);
-        h = lz_mix64(h ^ w);
+    uint8_t d[32];
+    uint64_t h;
+    lz_sha256(pg, 4096, d);
+    memcpy(&h, d, 8);
+    return h;
+}
+
+/* Confirm a candidate source by comparing the full page bytes in the
+ * backend (the prototype stores every host-visible LBA). */
+static int lz_confirm_src(FemuCtrl *n, uint64_t src_lpn, const uint8_t *pg)
+{
+    uint8_t *mb;
+    uint64_t off = src_lpn * 4096;
+    if (!n->mbe || !n->mbe->logical_space || n->mbe->size <= 0) {
+        return 1;   /* backend unavailable: cannot confirm */
     }
-    return lz_mix64(lz_mix64(h));
+    if (off + 4096 > (uint64_t)n->mbe->size) {
+        return 1;
+    }
+    mb = (uint8_t *)n->mbe->logical_space + off;
+    return memcmp(mb, pg, 4096) == 0;
 }
 
 static uint32_t lz_simhash(const uint8_t *pg)
@@ -679,10 +775,13 @@ uint64_t lz_decide_write_hint(FemuCtrl *n, NvmeRequest *req, uint32_t zone_idx,
             if (LZ.mode == LZ_MODE_DATAPATH) {
                 LZ.md_read_pages += 1;
                 e = lz_tab_lookup(z, fp);
-                if (e) {
+                if (e && lz_confirm_src(n, e->lba, pg)) {
                     src_zone = zid;
                     src_lpn = e->lba;
                     break;
+                }
+                if (e) {
+                    LZ.n_fp_collision++;
                 }
                 continue;
             }
@@ -730,9 +829,16 @@ uint64_t lz_decide_write_hint(FemuCtrl *n, NvmeRequest *req, uint32_t zone_idx,
                 LZ.md_read_pages += 1;
             }
             if (e) {
-                src_zone = zid;
-                src_lpn = e->lba;
-                break;
+                if (!lz_confirm_src(n, e->lba, pg)) {
+                    /* fingerprint collision: never dedup on a partial
+                     * match -- fall through as a miss */
+                    LZ.n_fp_collision++;
+                    e = NULL;
+                } else {
+                    src_zone = zid;
+                    src_lpn = e->lba;
+                    break;
+                }
             }
         }
 
@@ -899,7 +1005,10 @@ static void lz_release_outgoing(FemuCtrl *n, uint32_t zone_idx)
                 e->val * (4096 / LZ.n->zns->lbasz ? 4096 /
                           LZ.n->zns->lbasz : 1));
             lz_ensure_zone(n, src_zone);
-            if (LZ.zones[src_zone].incoming_refs > 0) {
+            /* A1: incoming_refs was incremented only for CROSS-zone
+             * descriptors, so only those may decrement it. */
+            if (src_zone != zone_idx &&
+                LZ.zones[src_zone].incoming_refs > 0) {
                 LZ.zones[src_zone].incoming_refs--;
             }
             lzmap_del(&LZ_desc, e->key);
@@ -916,6 +1025,11 @@ int lz_reset_zone_begin(FemuCtrl *n, uint32_t zone_idx)
     }
     qemu_mutex_lock(&lz_lock);
     lz_ensure_zone(n, zone_idx);
+    if (LZ.zones[zone_idx].state == LZ_ZSTATE_PENDING) {
+        /* A3: already deferred -- do not re-count or re-scan */
+        qemu_mutex_unlock(&lz_lock);
+        return 1;
+    }
     if (LZ.zones[zone_idx].incoming_refs > 0) {
         /* step 2: block new descriptors; step 4: release our outgoing
          * references now; step 5 (wait for incoming) is host-visible. */
@@ -956,8 +1070,10 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
             uint32_t src_zone = lz_zone_of_lba(LZ.n,
                 e->val * (4096 / LZ.n->zns->lbasz ? 4096 /
                           LZ.n->zns->lbasz : 1));
+            uint32_t owner_zone = lz_zone_of_lba(n, lba);
             lz_ensure_zone(n, src_zone);
-            if (LZ.zones[src_zone].incoming_refs > 0) {
+            if (owner_zone != src_zone &&
+                LZ.zones[src_zone].incoming_refs > 0) {
                 LZ.zones[src_zone].incoming_refs--;
             }
             lzmap_del(&LZ_desc, lpn);
@@ -967,6 +1083,24 @@ void lz_on_discard(FemuCtrl *n, uint64_t slba, uint32_t nlb)
         }
     }
     qemu_mutex_unlock(&lz_lock);
+}
+
+int lz_pending_due(FemuCtrl *n)
+{
+    int i, r = 0;
+    if (!lz_inited || !LZ.enabled) {
+        return 0;
+    }
+    qemu_mutex_lock(&lz_lock);
+    for (i = 0; i < LZ.n_zones; i++) {
+        if (LZ.zones[i].state == LZ_ZSTATE_PENDING &&
+            LZ.zones[i].incoming_refs == 0) {
+            r = 1;
+            break;
+        }
+    }
+    qemu_mutex_unlock(&lz_lock);
+    return r;
 }
 
 int lz_pop_finalize_zone(FemuCtrl *n)
@@ -1097,6 +1231,7 @@ void lz_stats_blob(FemuCtrl *n, LZStatsBlob *blob)
     blob->n_appends_rejected_pending = LZ.n_appends_rejected_pending;
     blob->n_seals = LZ.n_seals;
     blob->incoming_peak = LZ.incoming_peak;
+    blob->n_fp_collision = LZ.n_fp_collision;
     qemu_mutex_unlock(&lz_lock);
 }
 
