@@ -89,7 +89,11 @@ def main():
                 "probe_avg": round(r.get("probe_avg", 0.0), 3),
                 "ra_b_per_req": round(r.get("md_read_bytes_per_req", 0.0), 2),
                 "routing_fn": r.get("routing_fn_count", 0),
-                "cold_hits": r.get("cache_wi_hit", 0),
+                "wi_hits": r.get("cache_wi_hit", 0),
+                "shard_hits": r.get("cache_shard_hit", 0),
+                "shard_misses": r.get("cache_shard_miss", 0),
+                "filter_hits": r.get("cache_filter_hit", 0),
+                "filter_misses": r.get("cache_filter_miss", 0),
             }
             rows.append(row)
             print(f"[Q2] {wl}/{sk}: recall={row['recall']:.4f} "
