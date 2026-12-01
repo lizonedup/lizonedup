@@ -508,6 +508,15 @@ static uint64_t lz_md_append(struct zns_ssd *zns, uint64_t bytes,
     uint64_t lat = 0;
     LZ.md_pending_bytes += bytes;
     LZ.md_write_bytes += bytes;
+    /* B1: a route-table checkpoint is taken automatically once 64 MB of
+     * metadata log has accumulated since the previous checkpoint.       */
+    if (lz_inited && LZ.enabled &&
+        LZ.md_write_bytes - LZ.last_ckpt_md >= (64ULL << 20)) {
+        LZCkptInfo ck;
+        LZ.n_auto_ckpts++;
+        LZ.last_ckpt_md = LZ.md_write_bytes;
+        lz_checkpoint(LZ.n, 0, 0, &ck);
+    }
     while (LZ.md_pending_bytes >= 4096) {
         LZ.md_pending_bytes -= 4096;
         LZ.md_pages_written++;
@@ -535,6 +544,8 @@ void lz_init(FemuCtrl *n)
     memset(LZ.primary, -1, sizeof(LZ.primary));
     qemu_mutex_init(&lz_lock);
 
+    LZ.zattr_n = (int)n->num_zones;
+    LZ.zattr = g_malloc0(sizeof(uint32_t) * (LZ.zattr_n > 0 ? LZ.zattr_n : 1));
     if (LZ.enabled) {
         lzmap_init(&LZ_seen);
         lzmap_init(&LZ_desc);
@@ -563,8 +574,40 @@ int lz_is_enabled(FemuCtrl *n)
 /* ------------------------------------------------------------------ */
 /* C1 routing                                                          */
 
+void lz_set_zone_attr(FemuCtrl *n, uint32_t zid, uint32_t attr)
+{
+    if (!lz_inited || zid >= (uint32_t)LZ.zattr_n) {
+        return;
+    }
+    qemu_mutex_lock(&lz_lock);
+    LZ.zattr[zid] = attr;
+    qemu_mutex_unlock(&lz_lock);
+}
+
+uint32_t lz_get_zone_attr(FemuCtrl *n, uint32_t zid)
+{
+    if (!lz_inited || zid >= (uint32_t)LZ.zattr_n) {
+        return 0;
+    }
+    return LZ.zattr[zid];
+}
+
+/* A host-owned zone carries host-placed data and must never be used for
+ * device-side dedup placement (spdkhost 0xB4 semantics). */
+static int lz_zone_is_dedup_eligible(FemuCtrl *n, int zid)
+{
+    if (zid >= 0 && zid < LZ.zattr_n &&
+        (LZ.zattr[zid] & LZ_ZATTR_HOST_OWNED)) {
+        return 0;
+    }
+    return 1;
+}
+
 static int lz_zone_is_appendable(FemuCtrl *n, int zid)
 {
+    if (!lz_zone_is_dedup_eligible(n, zid)) {
+        return 0;
+    }
     NvmeZone *zone;
     if (zid < 0 || zid >= (int)n->num_zones) {
         return 0;
@@ -581,6 +624,12 @@ static int lz_zone_is_appendable(FemuCtrl *n, int zid)
     default:
         return 1;
     }
+}
+
+int lz_ent_cmp(const void *a, const void *b)
+{
+    const lz_ent *x = a, *y = b;
+    return x->fp < y->fp ? -1 : (x->fp > y->fp ? 1 : 0);
 }
 
 static void lz_seal_zone(FemuCtrl *n, int zid)
@@ -600,6 +649,37 @@ static void lz_seal_zone(FemuCtrl *n, int zid)
     idx_bytes = (uint64_t)z->used * 22;
     flt_bytes = (uint64_t)z->used * 9.84 / 8 + 64;
     pages = (idx_bytes + flt_bytes + 4095) / 4096;
+    /* B9: materialise the immutable identity shard (sorted by fp) and
+     * its root, as the paper describes for seal time. */
+    if (z->used > 0 && z->tab) {
+        uint32_t i, k = 0;
+        lz_ent *sorted;
+        uint8_t *buf;
+        extern int lz_ent_cmp(const void *, const void *);
+        sorted = g_malloc(sizeof(lz_ent) * z->used);
+        for (i = 0; i < z->cap; i++) {
+            if (z->tab[i].fp) {
+                sorted[k++] = z->tab[i];
+            }
+        }
+        z->shard_entries = k;
+        qsort(sorted, k, sizeof(lz_ent), lz_ent_cmp);
+        buf = g_malloc0((size_t)k * sizeof(lz_ent) + 8);
+        memcpy(buf, sorted, (size_t)k * sizeof(lz_ent));
+        {
+            uint8_t d[32];
+            lz_sha256(buf, (size_t)k * sizeof(lz_ent), d);
+            memcpy(&z->identity_root, d, 8);
+        }
+        g_free(buf);
+        g_free(sorted);
+    }
+    /* B4: metadata area at the zone tail, ~0.4% of the zone capacity */
+    {
+        uint64_t zp = (uint64_t)n->zone_capacity;
+        z->md_tail_pages = (uint32_t)((zp * 4) / 1000) + 1;
+        LZ.md_write_bytes += (uint64_t)z->md_tail_pages * 4096;
+    }
     LZ.md_write_bytes += pages * 4096;
     LZ.md_pages_written += pages;
 }
@@ -625,7 +705,7 @@ int lz_pick_zone(FemuCtrl *n, uint32_t lsh)
     }
     for (i = 0; i < (int)n->num_zones; i++) {
         uint8_t zs = zns_get_zone_state(&n->zone_array[i]);
-        if (zs == NVME_ZONE_STATE_EMPTY) {
+        if (zs == NVME_ZONE_STATE_EMPTY && lz_zone_is_dedup_eligible(n, i)) {
             nz = i;
             break;
         }
@@ -1034,6 +1114,10 @@ int lz_reset_zone_begin(FemuCtrl *n, uint32_t zone_idx)
         /* step 2: block new descriptors; step 4: release our outgoing
          * references now; step 5 (wait for incoming) is host-visible. */
         deferred = 1;
+        /* B9: RESET_INTENT is a real append-only record (zone id +
+         * generation) flushed to the metadata log before the zone is
+         * blocked for writes. */
+        LZ.md_write_bytes += 16;
         LZ.n_pending_resets++;
         LZ.n_pending_now++;
         LZ.zones[zone_idx].state = LZ_ZSTATE_PENDING;
@@ -1283,7 +1367,7 @@ typedef struct LZCkpt {
 static uint8_t *lz_ckpt_buf;
 static size_t   lz_ckpt_len;
 
-int lz_checkpoint(FemuCtrl *n, int op, LZCkptInfo *info)
+int lz_checkpoint(FemuCtrl *n, int op, int type, LZCkptInfo *info)
 {
     memset(info, 0, sizeof(*info));
     info->magic = LZ_CKPT_MAGIC;
@@ -1294,7 +1378,8 @@ int lz_checkpoint(FemuCtrl *n, int op, LZCkptInfo *info)
     int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (op == 0) {
         qemu_mutex_lock(&lz_lock);
-        size_t len = sizeof(LZCkpt) + (size_t)LZ.n_zones * 12;
+        size_t len = sizeof(LZCkpt) + (size_t)LZ.n_zones * 12 +
+                     (type == 1 ? (size_t)LZ.n_zones * 8 : 0);
         lz_ckpt_buf = g_realloc(lz_ckpt_buf, len);
         LZCkpt *ck = (LZCkpt *)lz_ckpt_buf;
         memset(ck, 0, sizeof(*ck));
@@ -1314,6 +1399,13 @@ int lz_checkpoint(FemuCtrl *n, int op, LZCkptInfo *info)
                                 (uint32_t)LZ.zones[i].state,
                                 LZ.zones[i].incoming_refs };
             memcpy(tail + (size_t)i * 12, ent, 12);
+        }
+        if (type == 1) {
+            /* full checkpoint: per-zone identity roots (B1 second type) */
+            uint8_t *r = tail + (size_t)LZ.n_zones * 12;
+            for (i = 0; i < LZ.n_zones; i++) {
+                memcpy(r + (size_t)i * 8, &LZ.zones[i].identity_root, 8);
+            }
         }
         qemu_mutex_unlock(&lz_lock);
         lz_ckpt_len = len;
@@ -1351,6 +1443,8 @@ int lz_checkpoint(FemuCtrl *n, int op, LZCkptInfo *info)
                              : n->zns->timing.pg_rd_lat[n->zns->flash_type];
     info->model_ns = (uint64_t)info->ckpt_pages * lat;
     info->replay_pages = info->md_delta_bytes / 4096;
+    info->ckpt_type = (uint32_t)type;
+    info->auto_ckpts = (uint32_t)LZ.n_auto_ckpts;
     info->ok = 1;
     return 0;
 }

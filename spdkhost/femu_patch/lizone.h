@@ -44,6 +44,12 @@ enum {
 #define LZ_CMD_STATS        0xB1    /* optional dptr: stats blob DMA'd back  */
 #define LZ_CMD_ZONE_QUERY   0xB2    /* cdw10 = zid, dptr: LZZoneInfo         */
 #define LZ_CMD_CHECKPOINT   0xB3    /* cdw10: 0=save 1=restore; dptr: blob    */
+#define LZ_CMD_ZONE_ATTR    0xB4    /* cdw10=zid, cdw11=attr bits             */
+
+/* per-zone attributes (0xB4) */
+#define LZ_ZATTR_DEDUP      (1u << 0)   /* device may route dedup here    */
+#define LZ_ZATTR_HOST_OWNED (1u << 1)   /* host-placed data; bypass dedup */
+
 
 /* zone-reset result marker returned in cdw0 (NvmeZonedResult.slba):
  * low 32 bits (0x5AD5D5D5) are what the host reads from cdw0 */
@@ -113,9 +119,13 @@ typedef struct LZCkptInfo {
     uint64_t n_writes;       /* device writes covered by the ckpt     */
     uint64_t md_delta_bytes; /* metadata log bytes since last ckpt    */
     uint64_t replay_pages;   /* md_delta_bytes / 4096 (recovery scan) */
+    uint32_t ckpt_type;      /* 0 route table, 1 full (identity)       */
+    uint32_t auto_ckpts;     /* checkpoints taken by the 64 MB trigger */
+    uint32_t identity_root;  /* low 32 bits of the full-ckpt root      */
+    uint32_t pad1;
 } LZCkptInfo;
 
-int lz_checkpoint(FemuCtrl *n, int op, LZCkptInfo *info);
+int lz_checkpoint(FemuCtrl *n, int op, int type, LZCkptInfo *info);
 
 /* per-zone info returned by LZ_CMD_ZONE_QUERY */
 #define LZ_ZINFO_MAGIC     0x4C5A5A49u  /* "LZZI" */
@@ -157,6 +167,10 @@ typedef struct LZZone {
     uint64_t md_wbytes;
     uint64_t md_rpages;
     uint64_t rmw_pages;
+    /* spdkhost: seal-time identity structures (B9) + zone-tail area (B4) */
+    uint64_t identity_root;   /* SHA-256 over the sorted shard            */
+    uint32_t shard_entries;
+    uint32_t md_tail_pages;   /* pages reserved at the zone tail for md   */
 } LZZone;
 
 typedef struct LZCtrl {
@@ -232,6 +246,12 @@ typedef struct LZCtrl {
     uint64_t n_discard_descs;
     uint64_t n_appends_rejected_pending;
     uint64_t n_fp_collision;
+    /* spdkhost: per-zone attributes (vendor 0xB4) */
+    uint32_t *zattr;
+    int zattr_n;
+    /* spdkhost: checkpoint policy (64 MB of metadata log between saves) */
+    uint64_t last_ckpt_md;
+    uint64_t n_auto_ckpts;
 } LZCtrl;
 
 /* ---- API used by zns.c / zftl.c ---- */
@@ -257,6 +277,8 @@ float lz_page_cr(FemuCtrl *n, NvmeRequest *req, uint32_t page_in_req);
     /* compression ratio of one 4 KiB page (balloon/combo)             */
 void lz_on_zone_reset(FemuCtrl *n, uint32_t zone_idx);
 int  lz_pending_due(FemuCtrl *n);
+void lz_set_zone_attr(FemuCtrl *n, uint32_t zid, uint32_t attr);
+uint32_t lz_get_zone_attr(FemuCtrl *n, uint32_t zid);
 void lz_on_zone_seal(FemuCtrl *n, uint32_t zone_idx);
 void lz_dump_stats(FemuCtrl *n);
 

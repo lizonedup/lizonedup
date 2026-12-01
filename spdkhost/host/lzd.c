@@ -740,7 +740,7 @@ int lzd_zone_query(struct lzd_ctx *c, uint32_t zid, lzd_zinfo *info)
     return rc < 0 ? rc : 0;
 }
 
-int lzd_checkpoint(struct lzd_ctx *c, int op, lzd_ckptinfo *out)
+int lzd_checkpoint(struct lzd_ctx *c, int op, int type, lzd_ckptinfo *out)
 {
     struct spdk_nvme_cmd cmd;
     uint8_t *buf = spdk_dma_zmalloc(sizeof(lzd_ckptinfo), 4096, NULL);
@@ -752,7 +752,7 @@ int lzd_checkpoint(struct lzd_ctx *c, int op, lzd_ckptinfo *out)
     memset(&cmd, 0, sizeof(cmd));
     cmd.opc = LZD_CMD_CHECKPOINT;
     cmd.nsid = 1;
-    cmd.cdw10 = (uint32_t)op;
+    cmd.cdw10 = (uint32_t)((op & 1) | ((type & 1) << 1));
     rc = lzd_io_raw(c, &cmd, buf, sizeof(lzd_ckptinfo));
     if (rc == 0) {
         memcpy(out, buf, sizeof(*out));
@@ -761,4 +761,16 @@ int lzd_checkpoint(struct lzd_ctx *c, int op, lzd_ckptinfo *out)
     }
     spdk_dma_free(buf);
     return rc < 0 ? rc : 0;
+}
+
+int lzd_zone_set_attr(struct lzd_ctx *c, uint32_t zid, uint32_t attr)
+{
+    struct spdk_nvme_cmd cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opc = LZD_CMD_ZONE_ATTR;
+    cmd.nsid = 1;
+    cmd.cdw10 = zid;
+    cmd.cdw11 = attr;
+    return lzd_io_raw(c, &cmd, NULL, 0) < 0 ? -1 : 0;
 }

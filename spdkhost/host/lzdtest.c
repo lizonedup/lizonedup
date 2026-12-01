@@ -806,6 +806,114 @@ static int do_t9(void)
 }
 
 
+
+/* ---------------- t11: vendor attributes + READ_ONLY reporting ------- */
+static int zone_report_one(struct lzd_ctx *c, uint32_t zid, lzd_zone_desc *out)
+{
+    uint32_t n = lzd_num_zones(c);
+    lzd_zone_desc *z = calloc(n, sizeof(*z));
+    int rc;
+    if (!z) {
+        return -1;
+    }
+    rc = lzd_zone_report(c, z, &n);
+    if (rc == 0 && zid < n) {
+        *out = z[zid];
+    } else {
+        rc = -1;
+    }
+    free(z);
+    return rc;
+}
+
+static int do_t11(void)
+{
+    uint8_t *pg = spdk_dma_zmalloc(LZD_PAGE, 4096, NULL);
+    lzd_zone_desc zd;
+    uint64_t lba = 0;
+    uint32_t i, owned = 0;
+    int rc;
+
+    /* (1) host-owned attribute: the device must not place dedup data in
+     * a zone the host owns. */
+    check(lzd_zone_set_attr(g_ctx, owned, LZD_ZATTR_HOST_OWNED) == 0,
+          "set host-owned attr");
+    check(zone_report_one(g_ctx, owned, &zd) == 0, "report owned zone");
+    {
+        uint64_t wp0 = zd.wp;
+        for (i = 0; i < 2000; i++) {
+            fill_page(0xF0000 + i, pg);
+            if (wr(g_ctx, pg, &lba) != 0) {
+                break;
+            }
+        }
+        check(zone_report_one(g_ctx, owned, &zd) == 0, "report after writes");
+        check(zd.wp == wp0, "host-owned zone untouched (wp %" PRIu64
+              " -> %" PRIu64 ")", wp0, zd.wp);
+    }
+    check(lzd_zone_set_attr(g_ctx, owned, LZD_ZATTR_DEDUP) == 0,
+          "clear host-owned attr");
+
+    /* (2) a deferred reset must be visible in zone report as READ_ONLY */
+    {
+        uint64_t zp = zone_pages(g_ctx);
+        uint64_t seed = 0xB0C0DE, l_p, l_d, l;
+        uint32_t zid_a, tries, gseed;
+        int deferred = 0, rotated = 0;
+
+        fill_page(seed, pg);
+        check(wr(g_ctx, pg, &l_p) == 0, "t11 seed");
+        zid_a = (uint32_t)(l_p / lzd_zone_size(g_ctx));
+        gseed = lzd_group_of(lzd_simhash(pg));
+        for (tries = 0; tries < (uint32_t)zp * 256 && !rotated; tries++) {
+            fill_page(0xB100000 + tries, pg);
+            if (lzd_group_of(lzd_simhash(pg)) != gseed) {
+                continue;
+            }
+            if (wr(g_ctx, pg, &l) != 0) {
+                break;
+            }
+            if ((uint32_t)(l / lzd_zone_size(g_ctx)) != zid_a) {
+                rotated = 1;
+            }
+        }
+        check(rotated, "group rotated past zone A (wrote %u pages)",
+              (unsigned)tries);
+        fill_page(seed, pg);
+        check(wr(g_ctx, pg, &l_d) == 0, "t11 dup");
+        check((uint32_t)(l_d / lzd_zone_size(g_ctx)) != zid_a,
+              "dup lands elsewhere");
+        check(verify_read(g_ctx, l_d, seed) == 0, "dup read-back");
+        rc = lzd_zone_reset(g_ctx, (uint64_t)zid_a * lzd_zone_size(g_ctx),
+                            &deferred);
+        check(rc == 0 && deferred == 1, "deferred reset (rc=%d d=%d)", rc,
+              deferred);
+        check(zone_report_one(g_ctx, zid_a, &zd) == 0, "report pending zone");
+        check((zd.zs >> 4) == 0x0D,
+              "pending zone reports READ_ONLY (got 0x%x)", zd.zs >> 4);
+        check(verify_read(g_ctx, l_d, seed) == 0,
+              "referencing read survives the deferral");
+        check(lzd_discard(g_ctx, l_d, 8) == 0, "discard releases the ref");
+        check(zone_report_one(g_ctx, zid_a, &zd) == 0, "report after final");
+        check((zd.zs >> 4) == 0x01,
+              "finalised zone reports EMPTY (got 0x%x)", zd.zs >> 4);
+    }
+
+    /* (3) both checkpoint types are accepted and the full one is larger */
+    {
+        lzd_ckptinfo a, b;
+        check(lzd_checkpoint(g_ctx, 0, 0, &a) == 0 && a.ok == 1, "route ckpt");
+        check(lzd_checkpoint(g_ctx, 0, 1, &b) == 0 && b.ok == 1, "full ckpt");
+        check(a.ckpt_type == 0 && b.ckpt_type == 1, "ckpt types (%u,%u)",
+              a.ckpt_type, b.ckpt_type);
+        check(b.ckpt_bytes >= a.ckpt_bytes, "full ckpt covers identity roots");
+        check(lzd_checkpoint(g_ctx, 1, 1, &b) == 0 && b.ok == 1,
+              "full ckpt restore");
+    }
+    spdk_dma_free(pg);
+    return 0;
+}
+
 /* ---------------- t10: checkpoint & recovery costs (E3) ---------------- */
 static void ckpt_report(const char *phase, const char *kind,
                         lzd_ckptinfo *ck)
@@ -841,7 +949,7 @@ static int do_t10(void)
         check(0, "t10 alloc");
         return 1;
     }
-    check(lzd_checkpoint(g_ctx, 0, &ck) == 0 && ck.ok == 1, "ckpt baseline");
+    check(lzd_checkpoint(g_ctx, 0, 0, &ck) == 0 && ck.ok == 1, "ckpt baseline");
     ckpt_report("p0-baseline", "save", &ck);
     for (b = 0; b < 3; b++) {
         uint32_t n = bursts[b];
@@ -855,10 +963,10 @@ static int do_t10(void)
         phase++;
         char tag[32];
         snprintf(tag, sizeof(tag), "p%d-after%uk", phase, n / 1000);
-        check(lzd_checkpoint(g_ctx, 1, &ck) == 0 && ck.ok == 1,
+        check(lzd_checkpoint(g_ctx, 1, 0, &ck) == 0 && ck.ok == 1,
               "ckpt restore p%d", phase);
         ckpt_report(tag, "restore", &ck);
-        check(lzd_checkpoint(g_ctx, 0, &ck) == 0 && ck.ok == 1,
+        check(lzd_checkpoint(g_ctx, 0, 0, &ck) == 0 && ck.ok == 1,
               "ckpt save p%d", phase);
         ckpt_report(tag, "save", &ck);
         /* correctness after restore: one dup + read-back */
@@ -1031,6 +1139,7 @@ int main(int argc, char **argv)
         else if (!strcmp(tok, "t8")) do_t8();
         else if (!strcmp(tok, "t9")) do_t9();
         else if (!strcmp(tok, "t10")) do_t10();
+        else if (!strcmp(tok, "t11")) do_t11();
         else if (!strcmp(tok, "bench")) do_bench(qd, npages);
         else { fprintf(stderr, "unknown test %s\n", tok); usage(); return 1; }
     }

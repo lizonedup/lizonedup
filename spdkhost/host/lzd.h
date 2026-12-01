@@ -31,6 +31,11 @@
 #define LZD_CMD_STATS        0xB1
 #define LZD_CMD_ZONE_QUERY   0xB2
 #define LZD_CMD_CHECKPOINT   0xB3
+#define LZD_CMD_ZONE_ATTR    0xB4
+
+/* per-zone attributes (0xB4) */
+#define LZD_ZATTR_DEDUP      (1u << 0)
+#define LZD_ZATTR_HOST_OWNED (1u << 1)
 #define LZD_RESET_DEFERRED   0x5AD5D5D5u   /* cdw0 marker */
 
 /* write path selector */
@@ -143,10 +148,18 @@ typedef struct lzd_ckptinfo {
     uint64_t n_writes;
     uint64_t md_delta_bytes;
     uint64_t replay_pages;
+    uint32_t ckpt_type;
+    uint32_t auto_ckpts;
+    uint32_t identity_root;
+    uint32_t pad1;
 } lzd_ckptinfo;
 
-/* op 0 = save checkpoint, 1 = restore from the last checkpoint */
-int lzd_checkpoint(struct lzd_ctx *c, int op, lzd_ckptinfo *out);
+/* op 0 = save checkpoint, 1 = restore from the last checkpoint;
+ * type 0 = route table, 1 = full (identity roots) */
+int lzd_checkpoint(struct lzd_ctx *c, int op, int type, lzd_ckptinfo *out);
+
+/* per-zone vendor attributes (dedup placement / host-owned) */
+int lzd_zone_set_attr(struct lzd_ctx *c, uint32_t zid, uint32_t attr);
 
 /* ---- content hashing (bit-exact mirrors of the device) ---- */
 uint64_t lzd_fingerprint(const void *page);
